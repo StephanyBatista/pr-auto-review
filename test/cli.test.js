@@ -3,7 +3,22 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseArgs, runAutoReview } from "../src/cli.js";
+import { parseArgs, runAutoReview as runActualAutoReview } from "../src/cli.js";
+import { normalizeReviewContext } from "../src/review-context.js";
+
+// External GitHub boundaries are controlled; the real CLI/context/payload logic still runs.
+function runAutoReview(opts, deps) {
+  return runActualAutoReview(opts, {
+    fetchReviewContext: async (repo, prNumber) => normalizeReviewContext({
+      repo, prNumber, inlineComments: [], threads: [], reviews: [], conversationComments: [],
+    }),
+    getPrState: async (repo, number) => {
+      const pr = (await deps.listOpenPrs(repo)).find(pr => pr.number === number);
+      return { state: "OPEN", isDraft: pr.isDraft, headRefOid: pr.headRefOid };
+    },
+    ...deps,
+  });
+}
 import { acquireLock, readState } from "../src/state.js";
 
 test("parseArgs parses --dry-run, --repo, --pr, --config, --state-dir", () => {
@@ -36,7 +51,7 @@ test("runAutoReview posts review and persists state on valid pi output, and neve
       }),
       runPiReview: async ({ prompt }) => {
         if (prompt.includes("PR #1")) {
-          return '```json\n{"summary":"Clean","findings":[]}\n```';
+          return '```json\n{"version":2,"summary":"Clean","findings":[],"assessments":[]}\n```';
         }
         return "not valid json output";
       },
@@ -81,7 +96,7 @@ test("runAutoReview dry-run uses the configured model without posting or writing
       preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
       runPiReview: async ({ model }) => {
         reviewModel = model;
-        return '```json\n{"summary":"ok","findings":[]}\n```';
+        return '```json\n{"version":2,"summary":"ok","findings":[],"assessments":[]}\n```';
       },
       submitPrReview: async () => {
         submitCalled = true;
@@ -133,7 +148,7 @@ for (const scenario of [
         }],
         hasUserReviewedCommit: async () => false,
         preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
-        runPiReview: async () => JSON.stringify({ summary: "Review details", findings: scenario.findings }),
+        runPiReview: async () => JSON.stringify({ version: 2, summary: "Review details", assessments: [], findings: scenario.findings.map(f => ({ ...f, classification: "new", rationale: "New issue", evidence: [{ path: f.path, line: 1, explanation: "Code evidence" }] })) }),
         submitPrReview: async () => {
           assert.equal(scenario.dryRun, false);
           assert.deepEqual(messages, [], "Do not log an approval before GitHub accepts it");
@@ -191,7 +206,7 @@ for (const failSecond of [false, true]) {
           active--;
           events.push(`end:${number}`);
           if (failSecond && number === "2") throw new Error("Review failed");
-          return JSON.stringify({ summary: "Reviewed", findings: [] });
+          return JSON.stringify({ version: 2, summary: "Reviewed", findings: [], assessments: [] });
         },
         submitPrReview: async (_repo, number) => {
           events.push(`submit:${number}`);
@@ -253,7 +268,7 @@ test("runAutoReview continues to remaining repos when checking existing reviews 
         return false;
       },
       preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
-      runPiReview: async () => '```json\n{"summary":"ok","findings":[]}\n```',
+      runPiReview: async () => '```json\n{"version":2,"summary":"ok","findings":[],"assessments":[]}\n```',
       submitPrReview: async (repo, prNumber, payload) => submitted.push({ repo, prNumber, payload }),
       log: () => {},
       errorLog: () => {},

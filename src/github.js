@@ -51,6 +51,16 @@ export async function getCurrentUser(exec = runCommand) {
   return login;
 }
 
+export async function getPrState(repo, prNumber, exec = runCommand) {
+  const { stdout } = await exec("gh", ["pr", "view", String(prNumber), "--repo", repo, "--json", "state,isDraft,headRefOid"]);
+  const state = JSON.parse(stdout);
+  if (!["OPEN", "CLOSED", "MERGED"].includes(state?.state)
+    || typeof state.isDraft !== "boolean" || typeof state.headRefOid !== "string" || !state.headRefOid) {
+    throw new Error("Incomplete PR state");
+  }
+  return state;
+}
+
 export async function listOpenPrs(repo, exec = runCommand) {
   const { stdout } = await exec("gh", [
     "pr",

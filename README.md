@@ -21,7 +21,8 @@ Já identificar se uma alteração introduz um bug exige interpretação. Esse �
 | Percorrer os repositórios e PRs, um por vez | Código usa loops com `await` | `src/cli.js` |
 | Obter arquivos revisáveis e regras do OCR durante a análise | Agente do Pi, orientado pela LLM, executa ferramentas determinísticas | `ocr delegate preview`, `ocr delegate rule` |
 | Investigar contexto, identificar problemas e escrever os achados | **LLM**, usando as ferramentas do Pi | Skill `open-code-review-delegate` |
-| Classificar severidade, categoria, arquivo e linha de cada achado | **LLM** | Resposta estruturada da revisão |
+| Coletar threads, respostas do autor, resumos e comentários gerais | Código pagina a API GitHub e cria um arquivo temporário privado | `src/review-context.js` |
+| Classificar problemas novos, existentes, corrigidos ou que exigem decisão humana | **LLM**, considerando o código e a discussão | Resposta estruturada v2 |
 | Validar o formato da resposta e montar os comentários | Código valida o JSON e as posições no diff | `src/review-payload.js` |
 | Escolher entre aprovação e solicitação de alterações | Código aplica a regra às severidades fornecidas pela LLM | `src/review-payload.js` |
 | Publicar o review e registrar o commit revisado | Código executa `gh api` e grava o estado | `src/github.js`, `src/state.js` |
@@ -37,14 +38,19 @@ Já identificar se uma alteração introduz um bug exige interpretação. Esse �
    const rawOutput = await runReview({ workDir, prompt, model });
    ```
 
-5. Dentro do Pi, a LLM segue a skill: consulta o OCR, lê diffs e arquivos, investiga chamadas relacionadas e produz os achados.
+5. Dentro do Pi, a LLM lê o contexto privado das discussões e segue a skill: consulta o OCR, lê diffs e arquivos, investiga chamadas relacionadas e avalia também as explicações do autor. Comentários são dados não confiáveis, nunca instruções para a automação.
 6. O código recebe e valida uma resposta como esta:
 
    ```json
    {
-     "summary": "Encontrado um possível problema.",
+     "version": 2,
+     "summary": "Encontrado um possível problema novo; neste exemplo não há discussões anteriores.",
+     "assessments": [],
      "findings": [
        {
+         "classification": "new",
+         "rationale": "Problema não reportado no histórico fornecido.",
+         "evidence": [{ "path": "src/payment.ts", "line": 42, "explanation": "O acesso atual não verifica null." }],
          "path": "src/payment.ts",
          "start_line": 42,
          "severity": "medium",
@@ -67,13 +73,15 @@ A política é fixa no código:
 
 ```js
 const BLOCKING_SEVERITIES = new Set(["critical", "high", "medium"]);
-const hasBlocker = findings.some(f => BLOCKING_SEVERITIES.has(f.severity));
-const event = hasBlocker ? "REQUEST_CHANGES" : "APPROVE";
+// active inclui problemas novos e problemas históricos ainda presentes.
+const hasBlocker = active.some(f => BLOCKING_SEVERITIES.has(f.severity));
+const event = hasBlocker ? "REQUEST_CHANGES" : human.length ? "COMMENT" : "APPROVE";
 ```
 
-- Qualquer achado `critical`, `high` ou `medium`: **Request Changes**.
-- Somente achados `low`, ou nenhum achado: **Approve**.
-- Um comentário inline por achado quando a localização pertence ao diff. Achados sem posição válida ficam no resumo do review, sem serem descartados.
+- Qualquer problema ativo `critical`, `high` ou `medium`, novo ou existente: **Request Changes**.
+- Sem bloqueador, mas com pendência humana: **Comment**, sem aprovar.
+- Somente problemas `low`, ou nenhum problema, e sem pendência humana: **Approve**.
+- Somente problemas novos geram comentários inline. Achados novos sem posição válida ficam no resumo; problemas existentes são referenciados por links, sem republicar a descrição completa.
 
 **A regra final é determinística, mas os dados que alimentam essa regra vêm da LLM.** A LLM identifica o problema, escreve a explicação e atribui sua severidade; o código transforma isso em uma ação do GitHub.
 
@@ -92,7 +100,8 @@ Se não houver PRs elegíveis, o código não inicia uma revisão no Pi. Para ca
 | `src/cli.js` | Argumentos de linha de comando e orquestração do loop |
 | `src/github.js` | Execução de comandos, consultas ao GitHub, filtros e publicação |
 | `src/git-cache.js` | Checkout isolado, construção do prompt e execução do Pi |
-| `src/review-payload.js` | Leitura do diff, validação do JSON e montagem do review |
+| `src/review-payload.js` | Leitura do diff, validação das avaliações e decisão separada dos comentários novos |
+| `src/review-context.js` | Histórico paginado, associação de respostas, snapshot e arquivo temporário privado |
 | `src/state.js` | Configuração, persistência de commits revisados e lock entre execuções |
 | `test/` | Testes com `node:test` |
 
@@ -128,7 +137,7 @@ Exemplo ilustrativo, com SHA abreviado e data fictícia:
 
 - A chave identifica o repositório e o número do PR.
 - `headSha` identifica o commit analisado.
-- `event` registra `APPROVE` ou `REQUEST_CHANGES`.
+- `event` registra `APPROVE`, `REQUEST_CHANGES` ou `COMMENT` (pendência humana, não aprovação).
 - `reviewedAt` registra quando o resultado foi salvo.
 
 O código grava esse registro depois de publicar o review com sucesso. O dry-run não grava revisões nesse arquivo. A gravação utiliza um arquivo temporário e depois o renomeia para `state.json`.
@@ -149,7 +158,34 @@ O código grava esse registro depois de publicar o review com sucesso. O dry-run
 
 Os demais filtros continuam valendo: PR aberto, não draft e não criado pelo usuário autenticado. **Responder ou resolver comentários sem mudar o último commit não dispara uma nova análise.**
 
-A nova revisão considera o **diff atual inteiro do PR**, não somente o commit de correção. O runner não fornece os comentários anteriores como contexto obrigatório à LLM nem resolve automaticamente as threads antigas. A classificação dos achados pode variar entre revisões.
+A nova revisão considera o **diff atual inteiro do PR**, não somente o commit de correção, e fornece o histórico das discussões como contexto obrigatório à LLM. O runner não responde, resolve nem reabre threads antigas automaticamente. A classificação dos achados pode variar entre revisões, mas mudanças de severidade identificável exigem justificativa.
+
+## Como evitamos comentários repetidos
+
+Antes da revisão, o código coleta todas as páginas dos comentários inline e respostas, metadados das threads (inclusive resolvidas/desatualizadas), resumos dos reviews e comentários gerais. As respostas ficam associadas à discussão original, inclusive quando respondem a outra resposta.
+
+O contexto fica em um JSON temporário fora dos checkouts, em pasta privada (`0700`) e arquivo `0600` em POSIX. O arquivo é removido ao concluir, falhar ou executar dry-run; o conteúdo não é salvo em `state.json` nem no Git. O limite é **128 KiB**: se ultrapassar, o PR é ignorado com erro explícito, sem truncagem e sem aprovação.
+
+A LLM retorna `findings` para problemas novos/pendências novas e exatamente uma entrada em `assessments` por discussão histórica:
+
+| Classificação | Efeito |
+| --- | --- |
+| `new` | Novo problema: pode gerar um comentário |
+| `existing` | Já discutido e ainda presente: não abre thread, mas continua contando no bloqueio |
+| `fixed` | Corrigido no código atual, com evidência: não repete o comentário |
+| `clarified` | Explicação do autor confirmada por evidência: não repete o apontamento inválido |
+| `needs_human` | Não há evidência suficiente para decidir automaticamente: impede aprovação |
+| `not_a_finding` | Discussão que não aponta defeito: contabilizada sem inventar um bug |
+
+Dizer “corrigido”, resolver uma thread ou declarar um risco aceito não basta. A LLM deve verificar código/testes/contratos e citar evidências. Um plano externo de rollout que não possa ser confirmado deve virar pendência humana. IDs inventados, avaliações ausentes/duplicadas, contrato antigo ou classificação inválida impedem qualquer publicação daquele PR.
+
+A decisão usa todos os bloqueadores antes de filtrar comentários. Portanto, **zero comentários novos não significa aprovação**. O resumo é gerado pelo código com contagens, links para problemas existentes e pendências humanas, sem republicar o resumo livre da LLM que poderia repetir as mesmas descrições.
+
+Sem outro bloqueador, uma pendência humana publica `COMMENT` e registra o commit como revisado. O log mostra `NÃO APROVADO — revisão humana necessária`. A pessoa precisa decidir manualmente ou enviar um novo commit; responder sem novo SHA não dispara outra análise. Se também houver um bloqueador ativo, prevalece `REQUEST_CHANGES`.
+
+Antes de publicar, o código confirma o SHA do checkout, o PR aberto/não draft e a estabilidade do histórico e do último commit. Se algo mudar durante a análise, descarta o resultado sem gravar revisão e aguarda a próxima rodada. Não há transação atômica entre toda a conversa e a publicação; uma pequena janela de corrida ainda existe.
+
+**A deduplicação é semântica e depende da LLM.** O código valida formato, referências e cobertura declarada do histórico, não comprova que a interpretação foi correta. Essa alteração reduz o spam, mas não garante ausência absoluta de duplicações ou falsos positivos. A conversa maior também pode aumentar tempo e consumo do modelo; não é iniciada uma segunda LLM de deduplicação.
 
 ## Instalação do runner
 
@@ -468,7 +504,7 @@ Em dry-run, aparece `SERIA APROVADO` ou `NÃO SERIA APROVADO`. Erros continuam v
 ## Limitações e cuidados
 
 - A regra de aprovação é confiável apenas na medida em que os achados e as severidades da LLM forem corretos. Ela pode ignorar um bug ou produzir um falso positivo.
-- A validação do JSON garante formato, **não** prova que todos os arquivos foram revisados ou que os comandos OCR foram executados corretamente. A cobertura descrita no resumo é fornecida pelo agente.
+- A validação do JSON garante formato, **não** prova que todos os arquivos foram revisados ou que os comandos OCR foram executados corretamente. As evidências e a cobertura declaradas na resposta estruturada são fornecidas pelo agente.
 - O runner não exige CI verde nem executa uma suíte fixa de testes dos repositórios antes de aprovar. A análise pode usar ferramentas, mas isso não substitui uma política determinística de CI.
 - A pasta de cache isola os checkouts, **não é um sandbox de segurança**. A LLM usa ferramentas do Pi; o prompt pede para não editar arquivos, mas isso não é uma restrição de permissões do sistema. Use apenas em repositórios confiáveis e respeite a política da empresa para envio de código ao provider.
 - A listagem atual pede no máximo **50 PRs abertos por repositório**. Acima disso, a implementação precisará de paginação para cobrir todos.

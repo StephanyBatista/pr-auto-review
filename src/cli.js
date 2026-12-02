@@ -11,18 +11,20 @@ import {
   writeState,
 } from "./state.js";
 import {
-  buildGitHubReviewPayload,
-  parsePiReviewOutput,
+  buildContextualReviewPayload,
+  parseContextualReviewOutput,
   parseUnifiedDiffRightHunks,
 } from "./review-payload.js";
 import {
   filterEligiblePrs,
+  getPrState,
   getCurrentUser,
   hasUserReviewedCommit,
   listOpenPrs,
   submitPrReview,
 } from "./github.js";
 import { buildReviewPrompt, preparePrCheckout, runPiReview } from "./git-cache.js";
+import { fetchReviewContext, createContextFile } from "./review-context.js";
 
 const DEFAULT_CONFIG_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "repos.json");
 const DEFAULT_STATE_DIR = path.join(os.homedir(), ".local", "state", "pr-auto-review");
@@ -62,6 +64,9 @@ export function parseArgs(argv) {
 
 export async function runAutoReview(opts, deps = {}) {
   const {
+    getPrState: getState = getPrState,
+    fetchReviewContext: fetchContext = fetchReviewContext,
+    createContextFile: contextFile = createContextFile,
     getCurrentUser: getUser = getCurrentUser,
     listOpenPrs: listPrs = listOpenPrs,
     hasUserReviewedCommit: checkReviewed = hasUserReviewedCommit,
@@ -108,28 +113,48 @@ export async function runAutoReview(opts, deps = {}) {
 
       for (const pr of eligible) {
         const tag = `${repo}#${pr.number} (${pr.headRefOid.slice(0, 7)})`;
+        let privateContext;
+        const checkState = state => {
+          if (state.state !== "OPEN" || state.isDraft || state.headRefOid !== pr.headRefOid) {
+            throw new Error("PR changed during review; waiting for next run");
+          }
+        };
         try {
+          checkState(await getState(repo, pr.number));
+          const context = await fetchContext(repo, pr.number);
+          privateContext = contextFile(context);
           const { workDir, diffText } = await prepareCheckout({
             stateDir: opts.stateDir,
             repo,
             prNumber: pr.number,
+            expectedHeadSha: pr.headRefOid,
             baseRefName: pr.baseRefName,
           });
           const diffHunks = parseUnifiedDiffRightHunks(diffText);
-          const prompt = buildReviewPrompt({ repo, pr, baseRefName: pr.baseRefName });
+          const prompt = buildReviewPrompt({ repo, pr, baseRefName: pr.baseRefName, contextPath: privateContext.filePath });
           const rawOutput = await runReview({ workDir, prompt, model });
-          const { summary, findings } = parsePiReviewOutput(rawOutput);
-          const payload = buildGitHubReviewPayload({
+          const { summary, findings, assessments } = parseContextualReviewOutput(rawOutput, context);
+          const payload = buildContextualReviewPayload({
             commitId: pr.headRefOid,
             summary,
             findings,
+            assessments,
+            context,
             diffHunks,
           });
+
+          const freshContext = await fetchContext(repo, pr.number);
+          checkState(await getState(repo, pr.number));
+          if (freshContext.fingerprint !== context.fingerprint) {
+            throw new Error("PR discussion changed during review; waiting for next run");
+          }
 
           if (opts.dryRun) {
             const status = payload.event === "APPROVE"
               ? "SERIA APROVADO"
-              : "NÃO SERIA APROVADO — alterações seriam solicitadas";
+              : payload.event === "COMMENT"
+                ? "NÃO SERIA APROVADO — revisão humana seria necessária"
+                : "NÃO SERIA APROVADO — alterações seriam solicitadas";
             log(`[dry-run] ${repo}#${pr.number}: ${status}`);
           } else {
             await submitReview(repo, pr.number, payload);
@@ -137,7 +162,9 @@ export async function runAutoReview(opts, deps = {}) {
             writeState(opts.stateDir, state);
             const status = payload.event === "APPROVE"
               ? "APROVADO"
-              : "NÃO APROVADO — alterações solicitadas";
+              : payload.event === "COMMENT"
+                ? "NÃO APROVADO — revisão humana necessária"
+                : "NÃO APROVADO — alterações solicitadas";
             log(`${repo}#${pr.number}: ${status}`);
           }
           reviewed++;
@@ -145,6 +172,8 @@ export async function runAutoReview(opts, deps = {}) {
           const msg = `Failed to review ${tag}: ${err.message}`;
           errorLog(msg);
           errors.push(msg);
+        } finally {
+          privateContext?.cleanup();
         }
       }
     }
