@@ -1,12 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  getPrState,
   getCurrentUser,
   listOpenPrs,
   hasUserReviewedCommit,
   filterEligiblePrs,
   submitPrReview,
 } from "../src/github.js";
+
+test("getPrState returns open draft and head metadata", async () => {
+  const state = { state: "OPEN", isDraft: false, headRefOid: "sha7" };
+  assert.deepEqual(await getPrState("org/repo", 7, async () => ({ stdout: JSON.stringify(state) })), state);
+  await assert.rejects(getPrState("org/repo", 7, async () => ({ stdout: "{}" })));
+});
 
 test("hasUserReviewedCommit matches case-insensitively on exact commit_id", async () => {
   const exec = async () => ({

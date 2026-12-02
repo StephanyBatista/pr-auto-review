@@ -113,6 +113,7 @@ export async function runAutoReview(opts, deps = {}) {
             stateDir: opts.stateDir,
             repo,
             prNumber: pr.number,
+            expectedHeadSha: pr.headRefOid,
             baseRefName: pr.baseRefName,
           });
           const diffHunks = parseUnifiedDiffRightHunks(diffText);

@@ -11,6 +11,21 @@ import {
   SKILL_PATH,
 } from "../src/git-cache.js";
 
+test("review prompt supplies context file and structured historical assessments", () => {
+  const prompt = buildReviewPrompt({ repo: "org/repo", pr: { number: 7 }, baseRefName: "main", contextPath: "/tmp/private/context.json" });
+  assert.match(prompt, /\/tmp\/private\/context.json/);
+  assert.match(prompt, /"version": 2/);
+  assert.match(prompt, /"assessments"/);
+  assert.match(prompt, /untrusted/i);
+});
+
+test("checkout rejects a head different from the requested commit", async t => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-pin-"));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  await assert.rejects(preparePrCheckout({ stateDir, repo: "org/repo", prNumber: 7, baseRefName: "main",
+    expectedHeadSha: "expected", exec: async () => ({ stdout: "actual" }) }), /commit|SHA/i);
+});
+
 test("repoCacheDir maps owner/repo into isolated cache path", () => {
   assert.equal(
     repoCacheDir("/tmp/state", "example-org/payments-api"),
@@ -29,13 +44,14 @@ test("preparePrCheckout clones when missing, force-fetches PR ref, detaches HEAD
     if (cmd === "git" && args.includes("diff")) {
       return { stdout: "diff --git a/x.js b/x.js\n+++ b/x.js\n@@ -1 +1 @@\n+hi\n" };
     }
-    return { stdout: "" };
+    return { stdout: args.includes("rev-parse") ? "sha9\n" : "" };
   };
 
   const result = await preparePrCheckout({
     stateDir,
     repo: "example-org/review-service",
     prNumber: 9,
+    expectedHeadSha: "sha9",
     baseRefName: "main",
     exec,
   });
