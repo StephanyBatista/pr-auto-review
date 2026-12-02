@@ -21,7 +21,8 @@ Já identificar se uma alteração introduz um bug exige interpretação. Esse �
 | Percorrer os repositórios e PRs, um por vez | Código usa loops com `await` | `src/cli.js` |
 | Obter arquivos revisáveis e regras do OCR durante a análise | Agente do Pi, orientado pela LLM, executa ferramentas determinísticas | `ocr delegate preview`, `ocr delegate rule` |
 | Investigar contexto, identificar problemas e escrever os achados | **LLM**, usando as ferramentas do Pi | Skill `open-code-review-delegate` |
-| Classificar severidade, categoria, arquivo e linha de cada achado | **LLM** | Resposta estruturada da revisão |
+| Coletar threads, respostas do autor, resumos e comentários gerais | Código pagina a API GitHub e cria um arquivo temporário privado | `src/review-context.js` |
+| Classificar problemas novos, existentes, corrigidos ou que exigem decisão humana | **LLM**, considerando o código e a discussão | Resposta estruturada v2 |
 | Validar o formato da resposta e montar os comentários | Código valida o JSON e as posições no diff | `src/review-payload.js` |
 | Escolher entre aprovação e solicitação de alterações | Código aplica a regra às severidades fornecidas pela LLM | `src/review-payload.js` |
 | Publicar o review e registrar o commit revisado | Código executa `gh api` e grava o estado | `src/github.js`, `src/state.js` |
@@ -37,14 +38,19 @@ Já identificar se uma alteração introduz um bug exige interpretação. Esse �
    const rawOutput = await runReview({ workDir, prompt, model });
    ```
 
-5. Dentro do Pi, a LLM segue a skill: consulta o OCR, lê diffs e arquivos, investiga chamadas relacionadas e produz os achados.
+5. Dentro do Pi, a LLM lê o contexto privado das discussões e segue a skill: consulta o OCR, lê diffs e arquivos, investiga chamadas relacionadas e avalia também as explicações do autor. Comentários são dados não confiáveis, nunca instruções para a automação.
 6. O código recebe e valida uma resposta como esta:
 
    ```json
    {
-     "summary": "Encontrado um possível problema.",
+     "version": 2,
+     "summary": "Encontrado um possível problema novo; neste exemplo não há discussões anteriores.",
+     "assessments": [],
      "findings": [
        {
+         "classification": "new",
+         "rationale": "Problema não reportado no histórico fornecido.",
+         "evidence": [{ "path": "src/payment.ts", "line": 42, "explanation": "O acesso atual não verifica null." }],
          "path": "src/payment.ts",
          "start_line": 42,
          "severity": "medium",
@@ -67,13 +73,15 @@ A política é fixa no código:
 
 ```js
 const BLOCKING_SEVERITIES = new Set(["critical", "high", "medium"]);
-const hasBlocker = findings.some(f => BLOCKING_SEVERITIES.has(f.severity));
-const event = hasBlocker ? "REQUEST_CHANGES" : "APPROVE";
+// active inclui problemas novos e problemas históricos ainda presentes.
+const hasBlocker = active.some(f => BLOCKING_SEVERITIES.has(f.severity));
+const event = hasBlocker ? "REQUEST_CHANGES" : human.length ? "COMMENT" : "APPROVE";
 ```
 
-- Qualquer achado `critical`, `high` ou `medium`: **Request Changes**.
-- Somente achados `low`, ou nenhum achado: **Approve**.
-- Um comentário inline por achado quando a localização pertence ao diff. Achados sem posição válida ficam no resumo do review, sem serem descartados.
+- Qualquer problema ativo `critical`, `high` ou `medium`, novo ou existente: **Request Changes**.
+- Sem bloqueador, mas com pendência humana: **Comment**, sem aprovar.
+- Somente problemas `low`, ou nenhum problema, e sem pendência humana: **Approve**.
+- Somente problemas novos geram comentários inline. Achados novos sem posição válida ficam no resumo; problemas existentes são referenciados por links, sem republicar a descrição completa.
 
 **A regra final é determinística, mas os dados que alimentam essa regra vêm da LLM.** A LLM identifica o problema, escreve a explicação e atribui sua severidade; o código transforma isso em uma ação do GitHub.
 
@@ -92,7 +100,8 @@ Se não houver PRs elegíveis, o código não inicia uma revisão no Pi. Para ca
 | `src/cli.js` | Argumentos de linha de comando e orquestração do loop |
 | `src/github.js` | Execução de comandos, consultas ao GitHub, filtros e publicação |
 | `src/git-cache.js` | Checkout isolado, construção do prompt e execução do Pi |
-| `src/review-payload.js` | Leitura do diff, validação do JSON e montagem do review |
+| `src/review-payload.js` | Leitura do diff, validação das avaliações e decisão separada dos comentários novos |
+| `src/review-context.js` | Histórico paginado, associação de respostas, snapshot e arquivo temporário privado |
 | `src/state.js` | Configuração, persistência de commits revisados e lock entre execuções |
 | `test/` | Testes com `node:test` |
 
@@ -128,7 +137,7 @@ Exemplo ilustrativo, com SHA abreviado e data fictícia:
 
 - A chave identifica o repositório e o número do PR.
 - `headSha` identifica o commit analisado.
-- `event` registra `APPROVE` ou `REQUEST_CHANGES`.
+- `event` registra `APPROVE`, `REQUEST_CHANGES` ou `COMMENT` (pendência humana, não aprovação).
 - `reviewedAt` registra quando o resultado foi salvo.
 
 O código grava esse registro depois de publicar o review com sucesso. O dry-run não grava revisões nesse arquivo. A gravação utiliza um arquivo temporário e depois o renomeia para `state.json`.
@@ -149,28 +158,133 @@ O código grava esse registro depois de publicar o review com sucesso. O dry-run
 
 Os demais filtros continuam valendo: PR aberto, não draft e não criado pelo usuário autenticado. **Responder ou resolver comentários sem mudar o último commit não dispara uma nova análise.**
 
-A nova revisão considera o **diff atual inteiro do PR**, não somente o commit de correção. O runner não fornece os comentários anteriores como contexto obrigatório à LLM nem resolve automaticamente as threads antigas. A classificação dos achados pode variar entre revisões.
+A nova revisão considera o **diff atual inteiro do PR**, não somente o commit de correção, e fornece o histórico das discussões como contexto obrigatório à LLM. O runner não responde, resolve nem reabre threads antigas automaticamente. A classificação dos achados pode variar entre revisões, mas mudanças de severidade identificável exigem justificativa.
+
+## Como evitamos comentários repetidos
+
+Antes da revisão, o código coleta todas as páginas dos comentários inline e respostas, metadados das threads (inclusive resolvidas/desatualizadas), resumos dos reviews e comentários gerais. As respostas ficam associadas à discussão original, inclusive quando respondem a outra resposta.
+
+O contexto fica em um JSON temporário fora dos checkouts, em pasta privada (`0700`) e arquivo `0600` em POSIX. O arquivo é removido ao concluir, falhar ou executar dry-run; o conteúdo não é salvo em `state.json` nem no Git. O limite é **128 KiB**: se ultrapassar, o PR é ignorado com erro explícito, sem truncagem e sem aprovação.
+
+A LLM retorna `findings` para problemas novos/pendências novas e exatamente uma entrada em `assessments` por discussão histórica:
+
+| Classificação | Efeito |
+| --- | --- |
+| `new` | Novo problema: pode gerar um comentário |
+| `existing` | Já discutido e ainda presente: não abre thread, mas continua contando no bloqueio |
+| `fixed` | Corrigido no código atual, com evidência: não repete o comentário |
+| `clarified` | Explicação do autor confirmada por evidência: não repete o apontamento inválido |
+| `needs_human` | Não há evidência suficiente para decidir automaticamente: impede aprovação |
+| `not_a_finding` | Discussão que não aponta defeito: contabilizada sem inventar um bug |
+
+Dizer “corrigido”, resolver uma thread ou declarar um risco aceito não basta. A LLM deve verificar código/testes/contratos e citar evidências. Um plano externo de rollout que não possa ser confirmado deve virar pendência humana. IDs inventados, avaliações ausentes/duplicadas, contrato antigo ou classificação inválida impedem qualquer publicação daquele PR.
+
+A decisão usa todos os bloqueadores antes de filtrar comentários. Portanto, **zero comentários novos não significa aprovação**. O resumo é gerado pelo código com contagens, links para problemas existentes e pendências humanas, sem republicar o resumo livre da LLM que poderia repetir as mesmas descrições.
+
+Sem outro bloqueador, uma pendência humana publica `COMMENT` e registra o commit como revisado. O log mostra `NÃO APROVADO — revisão humana necessária`. A pessoa precisa decidir manualmente ou enviar um novo commit; responder sem novo SHA não dispara outra análise. Se também houver um bloqueador ativo, prevalece `REQUEST_CHANGES`.
+
+Antes de publicar, o código confirma o SHA do checkout, o PR aberto/não draft e a estabilidade do histórico e do último commit. Se algo mudar durante a análise, descarta o resultado sem gravar revisão e aguarda a próxima rodada. Não há transação atômica entre toda a conversa e a publicação; uma pequena janela de corrida ainda existe.
+
+**A deduplicação é semântica e depende da LLM.** O código valida formato, referências e cobertura declarada do histórico, não comprova que a interpretação foi correta. Essa alteração reduz o spam, mas não garante ausência absoluta de duplicações ou falsos positivos. A conversa maior também pode aumentar tempo e consumo do modelo; não é iniciada uma segunda LLM de deduplicação.
 
 ## Instalação do runner
 
 ### 1. Pré-requisitos
 
-- macOS com Sheprd instalado em `/Applications/Sheprd.app` para usar o agendamento descrito abaixo.
-- Node.js 24 e npm (versão usada no ambiente atual).
-- Git e GitHub CLI (`gh`).
+A instalação do runner não exige macOS nem Sheprd. As instruções abaixo cobrem **macOS, Linux e Windows via WSL2**. A execução nativa do runner no Windows ainda não foi validada: os executáveis npm, como `pi.cmd`, podem exigir adaptação na chamada via `spawn`. Para executar o projeto no Windows sem essa adaptação, use o ambiente Linux do WSL2.
+
+Requisitos comuns:
+
+- Node.js 24 e npm.
+- Git e GitHub CLI (`gh`) disponíveis no `PATH`.
 - Pi com autenticação no provider escolhido.
-- OCR com suporte a `ocr delegate ... --format json` (v1.9.0 ou mais recente; ambiente atual usa v1.14.6).
-- Skill `open-code-review-delegate` instalada.
+- OCR com suporte a `ocr delegate ... --format json` (v1.9.0 ou mais recente).
+- Skill `open-code-review-delegate` instalada na pasta pessoal do usuário que executará o runner.
 - Permissão para ler os repositórios e publicar reviews com a conta do GitHub.
 
-Se as ferramentas ainda não estiverem instaladas, instale Node.js 24 pelo seu gerenciador de versões e, com Homebrew/npm disponíveis:
+**O agendamento é separado do runner.** A seção Sheprd deste README documenta a instalação no macOS, com `/Applications/Sheprd.app` e `launchd`. Esses comandos não se aplicam ao Linux ou Windows. No Linux/WSL, um agendador como cron ou systemd pode chamar o mesmo runner; isso precisa ser configurado separadamente e não é instalado por este projeto.
+
+#### Node.js 24
+
+Instale Node.js 24 pelo gerenciador de versões de sua preferência ou pelos [binários oficiais da versão 24](https://nodejs.org/download/release/latest-v24.x/). Em macOS, Linux ou WSL, com [nvm](https://github.com/nvm-sh/nvm) já instalado:
+
+```bash
+nvm install 24
+nvm use 24
+```
+
+#### macOS
+
+Com [Homebrew](https://brew.sh/) instalado:
 
 ```bash
 brew install gh git
-npm install -g @earendil-works/pi-coding-agent @alibaba-group/open-code-review
 ```
 
-A skill está no [repositório oficial do OCR](https://github.com/alibaba/open-code-review/tree/HEAD/skills/open-code-review-delegate). Copie a pasta `skills/open-code-review-delegate` desse repositório para `~/.agents/skills/open-code-review-delegate` caso ainda não esteja instalada. Instalar somente o binário `ocr` não substitui essa skill.
+#### Linux
+
+No Ubuntu/Debian, se os pacotes estiverem disponíveis nos repositórios da distribuição:
+
+```bash
+sudo apt update
+sudo apt install -y git gh
+```
+
+No Fedora:
+
+```bash
+sudo dnf install -y git gh
+```
+
+Se o pacote `gh` não estiver disponível ou estiver desatualizado, siga o [guia oficial de instalação do GitHub CLI no Linux](https://github.com/cli/cli/blob/trunk/docs/install_linux.md). Os comandos de Homebrew não são necessários nesses sistemas.
+
+#### Windows — WSL2 recomendado para o runner
+
+No PowerShell como administrador, caso ainda não tenha WSL instalado:
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+Reinicie o Windows se solicitado e conclua a criação do usuário no Ubuntu. Depois, **dentro do terminal Ubuntu/WSL**, siga as instruções Linux e instale Node.js, Pi, OCR, Git e `gh` nesse ambiente. Clone o projeto na pasta pessoal Linux, por exemplo `~/pr-auto-review`.
+
+Não dependa de ferramentas ou credenciais instaladas somente no Windows: faça a autenticação do `gh` e do Pi também dentro do WSL. Para agendamentos, o WSL precisa estar em execução; não suponha que o serviço macOS ou as tarefas Linux iniciem automaticamente no login do Windows.
+
+Se desejar instalar Git e GitHub CLI também no Windows nativo, com WinGet disponível:
+
+```powershell
+winget install --id Git.Git --exact
+winget install --id GitHub.cli --exact
+```
+
+Essas instalações nativas são opcionais e não substituem as dependências Linux usadas pelo runner no WSL. Não representam uma validação da execução nativa do projeto no Windows.
+
+#### Pi, OCR e verificação das ferramentas
+
+Com Node.js/npm disponíveis, execute no ambiente onde rodará o projeto (no Windows, use o terminal WSL):
+
+```bash
+npm install -g @earendil-works/pi-coding-agent @alibaba-group/open-code-review
+
+node --version
+git --version
+gh --version
+pi --version
+ocr --version
+```
+
+Confirme Node.js `v24.x` e OCR com suporte ao modo `delegate`. Se os comandos não forem encontrados após instalar, reabra o terminal e confira o `PATH`.
+
+#### Instalar a skill
+
+A skill está no [repositório oficial do OCR](https://github.com/alibaba/open-code-review/tree/HEAD/skills/open-code-review-delegate). Copie a pasta `skills/open-code-review-delegate` desse repositório para:
+
+| Ambiente | Pasta da skill |
+| --- | --- |
+| macOS / Linux / WSL | `~/.agents/skills/open-code-review-delegate` |
+| Windows nativo, para uso das ferramentas fora do runner | `%USERPROFILE%\.agents\skills\open-code-review-delegate` |
+
+O arquivo `SKILL.md` deve existir dentro dessa pasta. O runner resolve a pasta pessoal com `os.homedir()`. No WSL, `~` é a pasta pessoal do usuário Linux, não a do usuário Windows. Instalar somente o binário `ocr` não substitui essa skill.
 
 O projeto não tem dependências npm externas. Não precisa de `npm install` dentro desta pasta para executar o runner ou os testes.
 
@@ -186,13 +300,14 @@ pi --list-models gpt-6.2-sol
 
 A conta do `gh` será a autora dos reviews. Não use tokens com permissões além das necessárias. O acesso Git também precisa funcionar sem interação (por exemplo, chave SSH carregada se o ambiente reescreve URLs HTTPS para SSH).
 
-**Os caminhos abaixo são exemplos fictícios; ajuste-os para sua instalação:**
+**Os caminhos são exemplos fictícios; ajuste-os para sua instalação:**
 
-- Projeto: `/Users/seu-usuario/Documents/source/pr-auto-review`.
+- Projeto no macOS: `/Users/seu-usuario/Documents/source/pr-auto-review`.
+- Projeto no Linux/WSL: `/home/seu-usuario/pr-auto-review`.
 - Skill: `~/.agents/skills/open-code-review-delegate`. `SKILL_PATH` em `src/git-cache.js` resolve automaticamente a pasta pessoal do usuário.
-- Node/Pi/OCR: `/Users/seu-usuario/.nvm/versions/node/v24.15.0/bin` (exemplo com nvm).
+- Node/Pi/OCR com nvm: `~/.nvm/versions/node/v24.x.x/bin`; use a versão realmente instalada.
 
-Confira os caminhos reais com `command -v node pi ocr gh`. Ajuste os caminhos do projeto e o `PATH` no script Luau abaixo. Ao atualizar a versão do Node no nvm, confira também o `PATH` do agendamento. Não há instalador que adapte o script Luau automaticamente.
+Confira os caminhos reais com `command -v node pi ocr gh` em macOS/Linux/WSL. No PowerShell, use `Get-Command node, pi, ocr, gh` para as ferramentas nativas. Ajuste os caminhos do projeto e o `PATH` do seu agendador; o exemplo Luau abaixo é específico do macOS. Ao atualizar a versão do Node no nvm, confira também o `PATH` do agendamento. Não há instalador que adapte o script Luau automaticamente.
 
 ### 3. Obter o projeto e criar sua configuração privada
 
@@ -223,7 +338,7 @@ O modelo é passado explicitamente ao Pi com `--model`; essa configuração não
 ### 4. Rodar os testes e o dry-run antes de ativar
 
 ```bash
-cd /Users/seu-usuario/Documents/source/pr-auto-review
+# Execute dentro da pasta do projeto, em macOS/Linux/WSL:
 npm test
 
 # Um PR específico, sem publicar nada:
@@ -243,6 +358,8 @@ Argumentos disponíveis: `--dry-run`, `--repo owner/repo`, `--pr numero`, `--con
 **Sem `--dry-run`, o runner publica reviews reais.**
 
 ## Como funciona no Sheprd
+
+> **Esta seção é específica do macOS.** Os caminhos `/Applications/Sheprd.app` e os comandos de instalação do serviço via `launchd` não devem ser copiados para Linux ou Windows. Para executar o runner no Linux ou no WSL, utilize a instalação acima e configure o agendamento separadamente.
 
 O Sheprd utiliza o serviço local `sheprd-automate` para interpretar um arquivo Luau e executar o Node nos horários configurados. Ele não faz a análise do PR nem precisa manter um terminal Node aberto manualmente.
 
@@ -387,7 +504,7 @@ Em dry-run, aparece `SERIA APROVADO` ou `NÃO SERIA APROVADO`. Erros continuam v
 ## Limitações e cuidados
 
 - A regra de aprovação é confiável apenas na medida em que os achados e as severidades da LLM forem corretos. Ela pode ignorar um bug ou produzir um falso positivo.
-- A validação do JSON garante formato, **não** prova que todos os arquivos foram revisados ou que os comandos OCR foram executados corretamente. A cobertura descrita no resumo é fornecida pelo agente.
+- A validação do JSON garante formato, **não** prova que todos os arquivos foram revisados ou que os comandos OCR foram executados corretamente. As evidências e a cobertura declaradas na resposta estruturada são fornecidas pelo agente.
 - O runner não exige CI verde nem executa uma suíte fixa de testes dos repositórios antes de aprovar. A análise pode usar ferramentas, mas isso não substitui uma política determinística de CI.
 - A pasta de cache isola os checkouts, **não é um sandbox de segurança**. A LLM usa ferramentas do Pi; o prompt pede para não editar arquivos, mas isso não é uma restrição de permissões do sistema. Use apenas em repositórios confiáveis e respeite a política da empresa para envio de código ao provider.
 - A listagem atual pede no máximo **50 PRs abertos por repositório**. Acima disso, a implementação precisará de paginação para cobrir todos.

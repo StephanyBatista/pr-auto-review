@@ -82,48 +82,6 @@ function parseOptionalLine(value, fieldName) {
   return value;
 }
 
-export function parsePiReviewOutput(rawOutput) {
-  const jsonText = extractJsonText(rawOutput);
-  let parsed;
-  try {
-    parsed = JSON.parse(jsonText);
-  } catch (err) {
-    throw new Error(`Invalid JSON in pi review output: ${err.message}`);
-  }
-
-  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.findings)) {
-    throw new Error("Invalid pi review JSON: expected object with findings array");
-  }
-
-  const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
-  const findings = parsed.findings.map((item, idx) => {
-    if (!item || typeof item !== "object") {
-      throw new Error(`Invalid finding at index ${idx}: expected object`);
-    }
-    const filePath = typeof item.path === "string" ? item.path.trim().replace(/^\.\//, "") : "";
-    const content = typeof item.content === "string" ? item.content.trim() : "";
-    const severity = typeof item.severity === "string" ? item.severity.trim().toLowerCase() : "";
-    const category = typeof item.category === "string" ? item.category.trim().toLowerCase() : undefined;
-
-    if (!filePath) throw new Error(`Invalid finding at index ${idx}: missing path`);
-    if (!content) throw new Error(`Invalid finding at index ${idx}: missing content`);
-    if (!VALID_SEVERITIES.has(severity)) {
-      throw new Error(`Invalid finding severity "${item.severity}" at index ${idx}`);
-    }
-
-    return {
-      path: filePath,
-      start_line: parseOptionalLine(item.start_line, "start_line"),
-      end_line: parseOptionalLine(item.end_line, "end_line"),
-      severity,
-      category: category || undefined,
-      content,
-    };
-  });
-
-  return { summary, findings };
-}
-
 function nonempty(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -189,7 +147,7 @@ export function buildContextualReviewPayload({ commitId, findings, assessments, 
   const human = [...findings, ...assessments].filter(a => a.classification === "needs_human");
   const event = active.some(a => BLOCKING_SEVERITIES.has(a.severity))
     ? "REQUEST_CHANGES" : human.length ? "COMMENT" : "APPROVE";
-  const payload = buildGitHubReviewPayload({ commitId, diffHunks,
+  const payload = buildNewCommentsPayload({ commitId, diffHunks,
     summary: `Automated review: ${findings.filter(f => f.classification === "new").length} new findings; ${assessments.filter(a => a.classification === "existing").length} existing findings; ${human.length} human decisions.`,
     findings: findings.filter(f => f.classification === "new") });
   payload.event = event;
@@ -212,7 +170,7 @@ function findContainingHunk(hunks, line) {
   return hunks.find((h) => line >= h.start && line <= h.end) ?? null;
 }
 
-export function buildGitHubReviewPayload({ commitId, summary, findings, diffHunks }) {
+function buildNewCommentsPayload({ commitId, summary, findings, diffHunks }) {
   const hasBlocker = findings.some((f) => BLOCKING_SEVERITIES.has(f.severity));
   const event = hasBlocker ? "REQUEST_CHANGES" : "APPROVE";
 
