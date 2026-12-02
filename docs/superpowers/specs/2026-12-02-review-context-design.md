@@ -2,7 +2,7 @@
 
 **Data:** 2026-12-02
 
-**Estado:** proposta para aprovação antes da implementação.
+**Estado:** aprovado pelo usuário em 2026-12-02; pronto para planejamento.
 
 **Abordagem escolhida:** opção 2 — histórico + resposta estruturada + validação no código.
 
@@ -47,7 +47,7 @@ Uma falha de API, erro GraphQL, paginação incompleta ou inconsistência que im
 
 Criar um arquivo JSON temporário privado fora dos checkouts, com permissão restrita, e informar seu caminho no prompt. Removê-lo em `finally`, inclusive em erro e dry-run. Isso evita transportar uma conversa grande como argumento de linha de comando.
 
-**Decisão proposta:** limitar o JSON de contexto a 128 KiB. Se exceder, pular o PR com erro explícito, sem truncar silenciosamente nem aprovar com histórico parcial. O limite é uma proteção inicial, não uma afirmação de que toda conversa desse tamanho cabe em qualquer modelo.
+**Decisão aprovada:** limitar o JSON de contexto a 128 KiB. Se exceder, pular o PR com erro explícito, sem truncar silenciosamente nem aprovar com histórico parcial. O limite é uma proteção inicial, não uma afirmação de que toda conversa desse tamanho cabe em qualquer modelo.
 
 Instruir o agente a:
 
@@ -108,7 +108,7 @@ A classificação `new` não pode referenciar uma discussão com o mesmo problem
 
 ### 6. Concorrência com mudanças no PR
 
-**Decisão proposta:** antes de publicar, confirmar que o PR continua aberto e não draft, que o SHA analisado é o atual e que o histórico coletado não mudou durante a análise. Confirmar também o SHA do checkout usado na revisão.
+**Decisão aprovada:** antes de publicar, confirmar que o PR continua aberto e não draft, que o SHA analisado é o atual e que o histórico coletado não mudou durante a análise. Confirmar também o SHA do checkout usado na revisão.
 
 Se houver mudança, descartar o resultado, não registrar como revisado e aguardar a próxima rodada. Não executar loops de nova tentativa imediata que possam gerar spam ou gasto sem limite. A checagem reduz corridas, mas a API do GitHub não oferece transação atômica entre toda a conversa e a publicação do review.
 
