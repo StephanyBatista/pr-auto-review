@@ -155,22 +155,100 @@ A nova revisão considera o **diff atual inteiro do PR**, não somente o commit 
 
 ### 1. Pré-requisitos
 
-- macOS com Sheprd instalado em `/Applications/Sheprd.app` para usar o agendamento descrito abaixo.
-- Node.js 24 e npm (versão usada no ambiente atual).
-- Git e GitHub CLI (`gh`).
+A instalação do runner não exige macOS nem Sheprd. As instruções abaixo cobrem **macOS, Linux e Windows via WSL2**. A execução nativa do runner no Windows ainda não foi validada: os executáveis npm, como `pi.cmd`, podem exigir adaptação na chamada via `spawn`. Para executar o projeto no Windows sem essa adaptação, use o ambiente Linux do WSL2.
+
+Requisitos comuns:
+
+- Node.js 24 e npm.
+- Git e GitHub CLI (`gh`) disponíveis no `PATH`.
 - Pi com autenticação no provider escolhido.
-- OCR com suporte a `ocr delegate ... --format json` (v1.9.0 ou mais recente; ambiente atual usa v1.14.6).
-- Skill `open-code-review-delegate` instalada.
+- OCR com suporte a `ocr delegate ... --format json` (v1.9.0 ou mais recente).
+- Skill `open-code-review-delegate` instalada na pasta pessoal do usuário que executará o runner.
 - Permissão para ler os repositórios e publicar reviews com a conta do GitHub.
 
-Se as ferramentas ainda não estiverem instaladas, instale Node.js 24 pelo seu gerenciador de versões e, com Homebrew/npm disponíveis:
+**O agendamento é separado do runner.** A seção Sheprd deste README documenta a instalação no macOS, com `/Applications/Sheprd.app` e `launchd`. Esses comandos não se aplicam ao Linux ou Windows. No Linux/WSL, um agendador como cron ou systemd pode chamar o mesmo runner; isso precisa ser configurado separadamente e não é instalado por este projeto.
+
+#### Node.js 24
+
+Instale Node.js 24 pelo gerenciador de versões de sua preferência ou pelos [binários oficiais da versão 24](https://nodejs.org/download/release/latest-v24.x/). Em macOS, Linux ou WSL, com [nvm](https://github.com/nvm-sh/nvm) já instalado:
+
+```bash
+nvm install 24
+nvm use 24
+```
+
+#### macOS
+
+Com [Homebrew](https://brew.sh/) instalado:
 
 ```bash
 brew install gh git
-npm install -g @earendil-works/pi-coding-agent @alibaba-group/open-code-review
 ```
 
-A skill está no [repositório oficial do OCR](https://github.com/alibaba/open-code-review/tree/HEAD/skills/open-code-review-delegate). Copie a pasta `skills/open-code-review-delegate` desse repositório para `~/.agents/skills/open-code-review-delegate` caso ainda não esteja instalada. Instalar somente o binário `ocr` não substitui essa skill.
+#### Linux
+
+No Ubuntu/Debian, se os pacotes estiverem disponíveis nos repositórios da distribuição:
+
+```bash
+sudo apt update
+sudo apt install -y git gh
+```
+
+No Fedora:
+
+```bash
+sudo dnf install -y git gh
+```
+
+Se o pacote `gh` não estiver disponível ou estiver desatualizado, siga o [guia oficial de instalação do GitHub CLI no Linux](https://github.com/cli/cli/blob/trunk/docs/install_linux.md). Os comandos de Homebrew não são necessários nesses sistemas.
+
+#### Windows — WSL2 recomendado para o runner
+
+No PowerShell como administrador, caso ainda não tenha WSL instalado:
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+Reinicie o Windows se solicitado e conclua a criação do usuário no Ubuntu. Depois, **dentro do terminal Ubuntu/WSL**, siga as instruções Linux e instale Node.js, Pi, OCR, Git e `gh` nesse ambiente. Clone o projeto na pasta pessoal Linux, por exemplo `~/pr-auto-review`.
+
+Não dependa de ferramentas ou credenciais instaladas somente no Windows: faça a autenticação do `gh` e do Pi também dentro do WSL. Para agendamentos, o WSL precisa estar em execução; não suponha que o serviço macOS ou as tarefas Linux iniciem automaticamente no login do Windows.
+
+Se desejar instalar Git e GitHub CLI também no Windows nativo, com WinGet disponível:
+
+```powershell
+winget install --id Git.Git --exact
+winget install --id GitHub.cli --exact
+```
+
+Essas instalações nativas são opcionais e não substituem as dependências Linux usadas pelo runner no WSL. Não representam uma validação da execução nativa do projeto no Windows.
+
+#### Pi, OCR e verificação das ferramentas
+
+Com Node.js/npm disponíveis, execute no ambiente onde rodará o projeto (no Windows, use o terminal WSL):
+
+```bash
+npm install -g @earendil-works/pi-coding-agent @alibaba-group/open-code-review
+
+node --version
+git --version
+gh --version
+pi --version
+ocr --version
+```
+
+Confirme Node.js `v24.x` e OCR com suporte ao modo `delegate`. Se os comandos não forem encontrados após instalar, reabra o terminal e confira o `PATH`.
+
+#### Instalar a skill
+
+A skill está no [repositório oficial do OCR](https://github.com/alibaba/open-code-review/tree/HEAD/skills/open-code-review-delegate). Copie a pasta `skills/open-code-review-delegate` desse repositório para:
+
+| Ambiente | Pasta da skill |
+| --- | --- |
+| macOS / Linux / WSL | `~/.agents/skills/open-code-review-delegate` |
+| Windows nativo, para uso das ferramentas fora do runner | `%USERPROFILE%\.agents\skills\open-code-review-delegate` |
+
+O arquivo `SKILL.md` deve existir dentro dessa pasta. O runner resolve a pasta pessoal com `os.homedir()`. No WSL, `~` é a pasta pessoal do usuário Linux, não a do usuário Windows. Instalar somente o binário `ocr` não substitui essa skill.
 
 O projeto não tem dependências npm externas. Não precisa de `npm install` dentro desta pasta para executar o runner ou os testes.
 
@@ -186,13 +264,14 @@ pi --list-models gpt-6.2-sol
 
 A conta do `gh` será a autora dos reviews. Não use tokens com permissões além das necessárias. O acesso Git também precisa funcionar sem interação (por exemplo, chave SSH carregada se o ambiente reescreve URLs HTTPS para SSH).
 
-**Os caminhos abaixo são exemplos fictícios; ajuste-os para sua instalação:**
+**Os caminhos são exemplos fictícios; ajuste-os para sua instalação:**
 
-- Projeto: `/Users/seu-usuario/Documents/source/pr-auto-review`.
+- Projeto no macOS: `/Users/seu-usuario/Documents/source/pr-auto-review`.
+- Projeto no Linux/WSL: `/home/seu-usuario/pr-auto-review`.
 - Skill: `~/.agents/skills/open-code-review-delegate`. `SKILL_PATH` em `src/git-cache.js` resolve automaticamente a pasta pessoal do usuário.
-- Node/Pi/OCR: `/Users/seu-usuario/.nvm/versions/node/v24.15.0/bin` (exemplo com nvm).
+- Node/Pi/OCR com nvm: `~/.nvm/versions/node/v24.x.x/bin`; use a versão realmente instalada.
 
-Confira os caminhos reais com `command -v node pi ocr gh`. Ajuste os caminhos do projeto e o `PATH` no script Luau abaixo. Ao atualizar a versão do Node no nvm, confira também o `PATH` do agendamento. Não há instalador que adapte o script Luau automaticamente.
+Confira os caminhos reais com `command -v node pi ocr gh` em macOS/Linux/WSL. No PowerShell, use `Get-Command node, pi, ocr, gh` para as ferramentas nativas. Ajuste os caminhos do projeto e o `PATH` do seu agendador; o exemplo Luau abaixo é específico do macOS. Ao atualizar a versão do Node no nvm, confira também o `PATH` do agendamento. Não há instalador que adapte o script Luau automaticamente.
 
 ### 3. Obter o projeto e criar sua configuração privada
 
@@ -223,7 +302,7 @@ O modelo é passado explicitamente ao Pi com `--model`; essa configuração não
 ### 4. Rodar os testes e o dry-run antes de ativar
 
 ```bash
-cd /Users/seu-usuario/Documents/source/pr-auto-review
+# Execute dentro da pasta do projeto, em macOS/Linux/WSL:
 npm test
 
 # Um PR específico, sem publicar nada:
@@ -243,6 +322,8 @@ Argumentos disponíveis: `--dry-run`, `--repo owner/repo`, `--pr numero`, `--con
 **Sem `--dry-run`, o runner publica reviews reais.**
 
 ## Como funciona no Sheprd
+
+> **Esta seção é específica do macOS.** Os caminhos `/Applications/Sheprd.app` e os comandos de instalação do serviço via `launchd` não devem ser copiados para Linux ou Windows. Para executar o runner no Linux ou no WSL, utilize a instalação acima e configure o agendamento separadamente.
 
 O Sheprd utiliza o serviço local `sheprd-automate` para interpretar um arquivo Luau e executar o Node nos horários configurados. Ele não faz a análise do PR nem precisa manter um terminal Node aberto manualmente.
 
