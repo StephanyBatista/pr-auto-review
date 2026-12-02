@@ -1,6 +1,6 @@
 # Verificação: histórico e deduplicação de reviews
 
-Implementação em `feat/review-context`, partindo de `c1e705c`. Ainda não integrada no checkout da automação, sem push e sem publicação de reviews reais.
+Implementação desenvolvida em `feat/review-context`, partindo de `c1e705c`, e integrada localmente na `main` pelo merge `fe2f399`, conforme escolha do usuário. Os 59 testes passaram novamente no checkout integrado. A alteração anterior do README foi preservada no commit `99de1b9`. O agendamento foi pausado durante a integração; o arquivo Luau permaneceu inalterado e não exige nova aprovação. Sem push e sem publicação manual de reviews reais nesta validação.
 
 ## Código principal
 
