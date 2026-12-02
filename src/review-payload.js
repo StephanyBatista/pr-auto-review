@@ -120,6 +120,12 @@ export function parseContextualReviewOutput(rawOutput, context) {
         throw new Error("Invalid code evidence");
       }
     }
+    if (value.severity !== undefined && typeof value.severity !== "string") {
+      throw new Error("Invalid finding severity");
+    }
+    if (value.category !== undefined && !["bug", "security", "performance", "maintainability", "test", "style", "documentation", "other"].includes(value.category)) {
+      throw new Error("Invalid finding category");
+    }
     const severity = typeof value.severity === "string" ? value.severity.toLowerCase() : undefined;
     if ((active && !VALID_SEVERITIES.has(severity)) || (severity !== undefined && !VALID_SEVERITIES.has(severity))) {
       throw new Error("Invalid finding severity");

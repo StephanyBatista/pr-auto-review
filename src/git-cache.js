@@ -85,12 +85,12 @@ export function buildReviewPrompt({ repo, pr, baseRefName, contextPath }) {
     "  ],",
     '  "assessments": [{"discussion_id":"thread:ID_FROM_CONTEXT","classification":"existing","severity":"high","rationale":"Why still present after considering author replies","evidence":[{"path":"file.ext","line":10,"explanation":"Current evidence"}]}]',
     "}",
+    "```",
     "Use assessments: [] only when context.discussions is empty. Never invent IDs or omit discussions.",
     "findings classifications: new | needs_human. Historical assessment classifications: existing | fixed | clarified | needs_human | not_a_finding.",
     "For needs_human give rationale (and content for a new finding); evidence may be empty. For other historical classifications evidence is required except not_a_finding without previousSeverity.",
     "A new finding must not contain discussion_id or related_ids. Active new/existing issues require critical|high|medium|low severity.",
     "For fixed/clarified describe the actual correction or verified explanation in rationale and code evidence. Do not merely copy the author's assertion.",
-    "```",
     'If there are no issues, return "findings": [].',
   ].join("\n");
 }

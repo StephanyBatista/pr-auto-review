@@ -9,7 +9,7 @@ import { readState } from "../src/state.js";
 const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/review-context.json", import.meta.url)));
 const evidence = [{ path: "src/a.js", line: 20, explanation: "Still present despite the answer" }];
 
-for (const mode of ["existing", "human", "dry-run", "submit-error", "missing-assessment", "api-error", "oversized", "sha-changed", "closed", "draft", "reply-changed", "resolved-changed"]) {
+for (const mode of ["existing", "human", "dry-run", "human-dry-run", "review-error", "submit-error", "missing-assessment", "api-error", "oversized", "sha-changed", "closed", "draft", "reply-changed", "resolved-changed"]) {
   test(`history-aware CLI: ${mode}`, async t => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-history-cli-"));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -21,7 +21,7 @@ for (const mode of ["existing", "human", "dry-run", "submit-error", "missing-ass
     const continueCase = ["api-error", "oversized", "missing-assessment"].includes(mode);
     const prs = (continueCase ? [7, 8] : [7]).map(number => ({ number, title: "Example", body: "", url: "url", author: { login: "author" },
       isDraft: false, headRefOid: `sha${number}`, baseRefName: "main" }));
-    const result = await runAutoReview({ stateDir: dir, configPath, dryRun: mode === "dry-run" }, {
+    const result = await runAutoReview({ stateDir: dir, configPath, dryRun: mode.endsWith("dry-run") }, {
       getCurrentUser: async () => "reviewer",
       listOpenPrs: async () => prs,
       hasUserReviewedCommit: async () => false,
@@ -53,13 +53,14 @@ for (const mode of ["existing", "human", "dry-run", "submit-error", "missing-ass
         return { workDir: dir, diffText: "" };
       },
       runPiReview: async ({ prompt }) => {
+        if (mode === "review-error") throw new Error("Pi failed");
         const file = files.at(-1);
         assert.match(prompt, new RegExp(file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
         const ctx = JSON.parse(fs.readFileSync(file, "utf8"));
         if (ctx.prNumber === 7) assert.equal(ctx.discussions[0].messages[1].body, "Corrected; see code");
         return JSON.stringify({ version: 2, summary: "Summary", findings: [],
           assessments: mode === "missing-assessment" || ctx.prNumber === 8 ? [] : [{ discussion_id: "thread:T1",
-            classification: mode === "human" ? "needs_human" : "existing", severity: "high",
+            classification: mode.startsWith("human") ? "needs_human" : "existing", severity: "high",
             rationale: "Need verified evidence", evidence }] });
       },
       submitPrReview: async (_repo, number, payload) => {
@@ -78,11 +79,12 @@ for (const mode of ["existing", "human", "dry-run", "submit-error", "missing-ass
       assert.match(submitted[0].payload.body, /discussion_r101/);
       assert.equal(state[`${fixture.repo}#7`].event, event);
       if (mode === "human") assert.match(logs[0], /NÃO APROVADO — revisão humana necessária/);
-    } else if (mode === "dry-run") {
+    } else if (mode.endsWith("dry-run")) {
       assert.equal(result.ok, true);
       assert.deepEqual(submitted, []);
       assert.deepEqual(state, {});
       assert.match(logs[0], /dry-run/);
+      if (mode === "human-dry-run") assert.match(logs[0], /revisão humana seria necessária/);
     } else {
       assert.equal(result.ok, false);
       assert.equal(state[`${fixture.repo}#7`], undefined);

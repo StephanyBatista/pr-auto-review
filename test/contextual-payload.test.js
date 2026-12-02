@@ -55,6 +55,17 @@ test("rejects missing duplicate invented and legacy assessments", () => {
   assert.throws(() => payloads.parseContextualReviewOutput(JSON.stringify(review())));
 });
 
+test("rejects malformed optional severity", () => {
+  assert.throws(() => parse(review([{ ...assessment("fixed"), severity: 42 }])), /severity/i);
+});
+
+test("rejects malformed optional category", () => {
+  assert.throws(() => parse(review([assessment("fixed")], [{
+    classification: "new", path: "src/a.js", severity: "low", category: {},
+    content: "Issue", rationale: "New issue", evidence,
+  }])), /category/i);
+});
+
 test("severity changes require an explicit explanation", () => {
   const lower = { ...assessment(), severity: "low" };
   assert.throws(() => parse(review([lower])), /severity/i);

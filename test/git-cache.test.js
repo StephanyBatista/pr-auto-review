@@ -16,6 +16,9 @@ test("review prompt supplies context file and structured historical assessments"
   assert.match(prompt, /\/tmp\/private\/context.json/);
   assert.match(prompt, /"version": 2/);
   assert.match(prompt, /"assessments"/);
+  const schema = JSON.parse(/^```json\n([\s\S]*?)^```/m.exec(prompt)[1]);
+  assert.equal(schema.version, 2);
+  assert.ok(Array.isArray(schema.assessments));
   assert.match(prompt, /untrusted/i);
 });
 
