@@ -1,5 +1,5 @@
 const VALID_SEVERITIES = new Set(["critical", "high", "medium", "low"]);
-const BLOCKING_SEVERITIES = new Set(["critical", "high", "medium"]);
+const BLOCKING_SEVERITIES = new Set(["critical", "high"]);
 
 export function parseUnifiedDiffRightHunks(diffText) {
   const hunksByFile = new Map();
@@ -59,7 +59,7 @@ export function parseUnifiedDiffRightHunks(diffText) {
   return hunksByFile;
 }
 
-function extractJsonText(rawOutput) {
+export function extractJsonText(rawOutput) {
   if (typeof rawOutput !== "string" || !rawOutput.trim()) {
     throw new Error("Empty pi review output: expected JSON block");
   }
@@ -165,10 +165,21 @@ export function buildContextualReviewPayload({ commitId, findings, assessments, 
   return payload;
 }
 
-function formatFindingBody(finding) {
+function formatFindingBody(finding, where) {
   const sev = `[${finding.severity.toUpperCase()}]`;
   const cat = finding.category ? ` (${finding.category})` : "";
-  return `${sev}${cat} ${finding.content}`;
+  const loc = where ? ` (${where}, fora do trecho alterado)` : "";
+  return `${sev}${cat}${loc} ${finding.content}`;
+}
+
+// Outside-diff findings have no inline position, so they anchor to the first hunk of their file or of the PR.
+function anchorOutsideDiff(diffHunks, path) {
+  const own = diffHunks?.get(path)?.[0];
+  if (own) return { path, line: own.start };
+  for (const [anchorPath, hunks] of diffHunks ?? []) {
+    if (hunks.length) return { path: anchorPath, line: hunks[0].start };
+  }
+  return null;
 }
 
 function findContainingHunk(hunks, line) {
@@ -184,12 +195,20 @@ function buildNewCommentsPayload({ commitId, summary, findings, diffHunks }) {
   const fallbackLines = [];
 
   for (const finding of findings) {
-    const body = formatFindingBody(finding);
     const fileHunks = diffHunks?.get(finding.path);
     const targetLine = finding.end_line ?? finding.start_line;
     const endHunk = findContainingHunk(fileHunks, targetLine);
+    const loc = targetLine ? `${finding.path}:${targetLine}` : finding.path;
 
-    if (endHunk) {
+    if (!endHunk) {
+      const anchor = anchorOutsideDiff(diffHunks, finding.path);
+      if (anchor) {
+        comments.push({ path: anchor.path, line: anchor.line, side: "RIGHT", body: formatFindingBody(finding, loc) });
+      } else {
+        fallbackLines.push(`- \`${loc}\`: ${formatFindingBody(finding)}`);
+      }
+    } else {
+      const body = formatFindingBody(finding);
       const comment = {
         path: finding.path,
         line: targetLine,
@@ -204,9 +223,6 @@ function buildNewCommentsPayload({ commitId, summary, findings, diffHunks }) {
         }
       }
       comments.push(comment);
-    } else {
-      const loc = targetLine ? `${finding.path}:${targetLine}` : finding.path;
-      fallbackLines.push(`- \`${loc}\`: ${body}`);
     }
   }
 

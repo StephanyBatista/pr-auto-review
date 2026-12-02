@@ -7,7 +7,6 @@ import {
   loadReposConfig,
   readState,
   writeState,
-  isCommitReviewed,
   markCommitReviewed,
   acquireLock,
   releaseLock,
@@ -46,16 +45,18 @@ test("loadReposConfig rejects invalid model values", () => {
   }
 });
 
-test("state tracks reviewed PR by exact headSha and re-enables on new push", () => {
+test("state persists the last reviewed event and the follow-up checkpoint per PR", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-state-"));
   const state = readState(dir);
-  assert.equal(isCommitReviewed(state, "example-org/payments-api", 12, "sha1"), false);
+  assert.deepEqual(state.reviewed, {});
   markCommitReviewed(state, "example-org/payments-api", 12, "sha1", "REQUEST_CHANGES");
+  state.reviewed["example-org/payments-api#12"].lastCheckedHeadSha = "sha1";
+  state.reviewed["example-org/payments-api#12"].lastCheckedThreadsFingerprint = "fp";
   writeState(dir, state);
 
-  const reloaded = readState(dir);
-  assert.equal(isCommitReviewed(reloaded, "example-org/payments-api", 12, "sha1"), true);
-  assert.equal(isCommitReviewed(reloaded, "example-org/payments-api", 12, "sha2"), false);
+  const entry = readState(dir).reviewed["example-org/payments-api#12"];
+  assert.equal(entry.event, "REQUEST_CHANGES");
+  assert.equal(entry.lastCheckedThreadsFingerprint, "fp");
 });
 
 test("acquireLock blocks when held by a live PID and reclaims dead or stale locks", () => {

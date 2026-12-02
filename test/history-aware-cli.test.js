@@ -24,7 +24,7 @@ for (const mode of ["existing", "human", "dry-run", "human-dry-run", "review-err
     const result = await runAutoReview({ stateDir: dir, configPath, dryRun: mode.endsWith("dry-run") }, {
       getCurrentUser: async () => "reviewer",
       listOpenPrs: async () => prs,
-      hasUserReviewedCommit: async () => false,
+      getLastUserReview: async () => null,
       getPrState: async (_repo, number) => {
         const last = ++counts.state > 1 && number === 7;
         return { state: last && mode === "closed" ? "CLOSED" : "OPEN", isDraft: last && mode === "draft",

@@ -103,3 +103,12 @@ export async function runPiReview({ workDir, prompt, model, timeoutMs = 10 * 60_
   );
   return stdout;
 }
+
+export async function runPiFollowUp({ workDir, prompt, model, timeoutMs = 10 * 60_000, exec = runCommand }) {
+  const { stdout } = await exec(
+    "pi",
+    ["-p", "--no-session", "--no-context-files", "--model", model, prompt],
+    { cwd: workDir, timeoutMs }
+  );
+  return stdout;
+}

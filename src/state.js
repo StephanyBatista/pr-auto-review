@@ -40,11 +40,6 @@ export function writeState(stateDir, state) {
   fs.renameSync(tmpPath, filePath);
 }
 
-export function isCommitReviewed(state, repo, prNumber, headSha) {
-  const entry = state?.reviewed?.[`${repo}#${prNumber}`];
-  return Boolean(entry && entry.headSha === headSha);
-}
-
 export function markCommitReviewed(state, repo, prNumber, headSha, event) {
   state.reviewed[`${repo}#${prNumber}`] = {
     headSha,

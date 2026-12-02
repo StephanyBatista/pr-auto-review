@@ -44,7 +44,7 @@ test("runAutoReview posts review and persists state on valid pi output, and neve
         { number: 1, title: "Good PR", body: "", url: "u1", isDraft: false, author: { login: "alice" }, headRefOid: "sha1", baseRefName: "main", headRefName: "f1" },
         { number: 2, title: "Broken Pi PR", body: "", url: "u2", isDraft: false, author: { login: "bob" }, headRefOid: "sha2", baseRefName: "main", headRefName: "f2" },
       ],
-      hasUserReviewedCommit: async () => false,
+      getLastUserReview: async () => null,
       preparePrCheckout: async () => ({
         workDir: dir,
         diffText: "diff --git a/a.js b/a.js\n+++ b/a.js\n@@ -1,1 +1,2 @@\n line1\n+line2\n",
@@ -92,7 +92,7 @@ test("runAutoReview dry-run uses the configured model without posting or writing
       listOpenPrs: async () => [
         { number: 5, title: "Test", body: "", url: "u", isDraft: false, author: { login: "alice" }, headRefOid: "sha5", baseRefName: "main", headRefName: "f" },
       ],
-      hasUserReviewedCommit: async () => false,
+      getLastUserReview: async () => null,
       preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
       runPiReview: async ({ model }) => {
         reviewModel = model;
@@ -114,9 +114,10 @@ test("runAutoReview dry-run uses the configured model without posting or writing
 
 for (const scenario of [
   { name: "approval", findings: [], dryRun: false, expected: "org/repo#7: APROVADO" },
+  { name: "medium comment without blocker", findings: [{ path: "a.js", severity: "medium", content: "Minor detail" }], dryRun: false, expected: "org/repo#7: APROVADO" },
   {
     name: "requested changes",
-    findings: [{ path: "a.js", severity: "medium", content: "Issue details should not appear in the log" }],
+    findings: [{ path: "a.js", severity: "high", content: "Issue details should not appear in the log" }],
     dryRun: false,
     expected: "org/repo#7: NÃO APROVADO — alterações solicitadas",
   },
@@ -146,7 +147,7 @@ for (const scenario of [
           isDraft: false, author: { login: "alice" }, headRefOid: "sha7",
           baseRefName: "main", headRefName: "feature",
         }],
-        hasUserReviewedCommit: async () => false,
+        getLastUserReview: async () => null,
         preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
         runPiReview: async () => JSON.stringify({ version: 2, summary: "Review details", assessments: [], findings: scenario.findings.map(f => ({ ...f, classification: "new", rationale: "New issue", evidence: [{ path: f.path, line: 1, explanation: "Code evidence" }] })) }),
         submitPrReview: async () => {
@@ -193,7 +194,7 @@ for (const failSecond of [false, true]) {
           isDraft: false, author: { login: "alice" }, headRefOid: `sha${number}`,
           baseRefName: "main", headRefName: `feature-${number}`,
         })),
-        hasUserReviewedCommit: async () => false,
+        getLastUserReview: async () => null,
         preparePrCheckout: async ({ prNumber }) => {
           events.push(`checkout:${prNumber}`);
           return { workDir: path.join(dir, String(prNumber)), diffText: "" };
@@ -263,7 +264,7 @@ test("runAutoReview continues to remaining repos when checking existing reviews 
       listOpenPrs: async (repo) => [
         { number: 1, title: repo, body: "", url: "u", isDraft: false, author: { login: "alice" }, headRefOid: "sha1", baseRefName: "main", headRefName: "f" },
       ],
-      hasUserReviewedCommit: async (repo) => {
+      getLastUserReview: async (repo) => {
         if (repo === "org/bad") throw new Error("network timeout");
         return false;
       },

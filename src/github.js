@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { isCommitReviewed } from "./state.js";
 
 export function runCommand(cmd, args, { cwd, input, timeoutMs = 120_000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -81,7 +80,7 @@ export async function listOpenPrs(repo, exec = runCommand) {
 
 const REVIEWED_STATES = new Set(["APPROVED", "CHANGES_REQUESTED", "COMMENTED"]);
 
-export async function hasUserReviewedCommit(repo, prNumber, user, headSha, exec = runCommand) {
+export async function getLastUserReview(repo, prNumber, user, exec = runCommand) {
   const { stdout } = await exec("gh", [
     "api",
     "--paginate",
@@ -92,17 +91,17 @@ export async function hasUserReviewedCommit(repo, prNumber, user, headSha, exec 
   const reviews = Array.isArray(parsed[0]) ? parsed.flat() : parsed;
   const targetUser = user.toLowerCase();
 
-  return reviews.some(
+  return reviews.filter(
     (r) =>
       r &&
-      r.commit_id === headSha &&
       REVIEWED_STATES.has(r.state) &&
       typeof r.user?.login === "string" &&
       r.user.login.toLowerCase() === targetUser
-  );
+  ).at(-1) ?? null;
 }
 
-export async function filterEligiblePrs({ repo, prs, currentUser, state, hasReviewedOnGitHub }) {
+// ocr: no review by the automation yet. follow: its last review requested changes.
+export async function filterEligiblePrs({ prs, currentUser, getLastReview }) {
   const me = currentUser.toLowerCase();
   const eligible = [];
 
@@ -110,12 +109,21 @@ export async function filterEligiblePrs({ repo, prs, currentUser, state, hasRevi
     if (pr.isDraft) continue;
     const author = typeof pr.author?.login === "string" ? pr.author.login.toLowerCase() : "";
     if (author === me) continue;
-    if (isCommitReviewed(state, repo, pr.number, pr.headRefOid)) continue;
-    if (await hasReviewedOnGitHub(pr)) continue;
-    eligible.push(pr);
+    const last = await getLastReview(pr);
+    if (!last) eligible.push({ pr, mode: "ocr", reviewCommitId: null });
+    else if (last.state === "CHANGES_REQUESTED") eligible.push({ pr, mode: "follow", reviewCommitId: last.commit_id });
   }
 
   return eligible;
+}
+
+export async function resolveReviewThread(threadId, exec = runCommand) {
+  const query = "mutation($id:ID!){ resolveReviewThread(input:{threadId:$id}){ thread { id isResolved } } }";
+  const { stdout } = await exec("gh", ["api", "graphql", "-f", `query=${query}`, "-f", `id=${threadId}`]);
+  const response = JSON.parse(stdout);
+  if (response.errors?.length || response.data?.resolveReviewThread?.thread?.isResolved !== true) {
+    throw new Error(`Failed to resolve review thread ${threadId}`);
+  }
 }
 
 export async function submitPrReview(repo, prNumber, payload, exec = runCommand) {

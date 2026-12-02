@@ -16,7 +16,7 @@ Já identificar se uma alteração introduz um bug exige interpretação. Esse �
 | --- | --- | --- |
 | Definir os repositórios consultados | Código lê a lista configurada; não descobre repositórios sozinho | `repos.json`, `src/state.js` |
 | Buscar PRs abertos | Código executa `gh pr list` | `src/github.js` |
-| Ignorar drafts, PRs próprios e commits já revisados | Código aplica condições e consulta o estado local e o GitHub | `src/github.js`, `src/state.js` |
+| Ignorar drafts, PRs próprios, PRs já aprovados/comentados e escolher OCR ou checagem de threads | Código aplica condições sobre os reviews da conta no GitHub | `src/github.js`, `src/cli.js` |
 | Clonar, atualizar e selecionar o PR | Código executa Git em uma pasta de cache | `src/git-cache.js` |
 | Percorrer os repositórios e PRs, um por vez | Código usa loops com `await` | `src/cli.js` |
 | Obter arquivos revisáveis e regras do OCR durante a análise | Agente do Pi, orientado pela LLM, executa ferramentas determinísticas | `ocr delegate preview`, `ocr delegate rule` |
@@ -30,7 +30,7 @@ Já identificar se uma alteração introduz um bug exige interpretação. Esse �
 ### Fluxo de uma revisão
 
 1. O Node lê `repos.json` e consulta os PRs abertos via `gh`.
-2. Filtra drafts, PRs do usuário autenticado e commits já revisados. A verificação considera tanto `state.json` quanto reviews existentes desse usuário no GitHub.
+2. Filtra drafts e PRs do usuário autenticado. Pelo último review desse usuário no GitHub, cada PR vira `ocr` (ainda não revisado: roda o OCR uma única vez), `follow` (último review é `CHANGES_REQUESTED`: sem OCR, só checa as threads) ou é ignorado (aprovado ou comentado).
 3. Para cada PR elegível, prepara um checkout isolado em cache e calcula o diff. Esse diff também serve para determinar onde os comentários inline podem ser posicionados.
 4. Monta o prompt e inicia o Pi com o modelo configurado:
 
@@ -72,16 +72,16 @@ Nesse modo **delegate**, quem faz a análise inteligente é a LLM do Pi, não um
 A política é fixa no código:
 
 ```js
-const BLOCKING_SEVERITIES = new Set(["critical", "high", "medium"]);
+const BLOCKING_SEVERITIES = new Set(["critical", "high"]);
 // active inclui problemas novos e problemas históricos ainda presentes.
 const hasBlocker = active.some(f => BLOCKING_SEVERITIES.has(f.severity));
 const event = hasBlocker ? "REQUEST_CHANGES" : human.length ? "COMMENT" : "APPROVE";
 ```
 
-- Qualquer problema ativo `critical`, `high` ou `medium`, novo ou existente: **Request Changes**.
+- Qualquer problema ativo `critical` ou `high`, novo ou existente: **Request Changes**. `medium` e `low` não bloqueiam.
 - Sem bloqueador, mas com pendência humana: **Comment**, sem aprovar.
 - Somente problemas `low`, ou nenhum problema, e sem pendência humana: **Approve**.
-- Somente problemas novos geram comentários inline. Achados novos sem posição válida ficam no resumo; problemas existentes são referenciados por links, sem republicar a descrição completa.
+- Somente problemas novos geram comentários inline. Achado novo fora do diff é ancorado na primeira linha alterada do mesmo arquivo (ou do PR), com a localização real no texto, para virar thread resolvível. Sem nenhum trecho alterado, fica no resumo. Problemas existentes são referenciados por links, sem republicar a descrição completa.
 
 **A regra final é determinística, mas os dados que alimentam essa regra vêm da LLM.** A LLM identifica o problema, escreve a explicação e atribui sua severidade; o código transforma isso em uma ação do GitHub.
 
@@ -144,19 +144,17 @@ O código grava esse registro depois de publicar o review com sucesso. O dry-run
 
 **Esse arquivo guarda somente a última revisão registrada de cada PR**, não o histórico completo nem os textos dos achados. Quando outro commit desse PR é revisado, a entrada é substituída. Os reviews publicados e seus comentários ficam no GitHub; o runner também consulta os reviews do usuário autenticado no GitHub para evitar repetir a análise do mesmo commit, mesmo sem um registro local correspondente.
 
-### Exemplo: PR não aprovado, correção e nova análise
+### Exemplo: PR não aprovado, correção e aprovação
 
-1. A automação revisa o **PR #123**, no commit `abc123`.
-2. Encontra problemas e publica **Request Changes**.
-3. Registra em `state.json` que `abc123` já foi revisado.
-4. O autor corrige os problemas e faz push do commit `def456`.
-5. Como o último commit mudou, o PR volta a ser elegível para a fila nas próximas execuções, dentro do horário configurado, desde que não tenha um review desse usuário no novo commit.
-6. A LLM realiza uma nova revisão:
-   - Sem problemas **Critical/High/Medium**: o código publica **Approve**.
-   - Com problemas bloqueantes: o código publica **Request Changes** novamente.
-7. Após a publicação, a entrada local passa a registrar `def456` e o novo resultado.
+1. A automação revisa o **PR #123** uma única vez com o OCR e publica **Request Changes** (com threads `critical`/`high`).
+2. Nas execuções seguintes, o OCR **não roda mais** nesse PR, mesmo com novos commits.
+3. Se todas as threads `critical`/`high` da automação já estiverem resolvidas no GitHub, o código publica **Approve** sem chamar a LLM.
+4. Se alguma thread continuar aberta **e** houve novo commit ou resposta do autor, o Pi faz uma checagem leve, sem OCR, só dessas threads:
+   - Com evidência no código atual, a thread é marcada como resolvida via GraphQL (`resolveReviewThread`).
+   - Sem evidência suficiente, a thread continua aberta, sem novo comentário. O checkpoint (`lastCheckedHeadSha` e fingerprint das threads) em `state.json` impede reavaliar o mesmo estado nas próximas execuções.
+   - Quando não restar nenhuma thread `critical`/`high` aberta, o código publica **Approve**.
 
-Os demais filtros continuam valendo: PR aberto, não draft e não criado pelo usuário autenticado. **Responder ou resolver comentários sem mudar o último commit não dispara uma nova análise.**
+Se a última revisão da automação não tiver threads `critical`/`high` (por exemplo, só `medium`), o PR é ignorado sem aprovação automática. Resolver as threads manualmente no GitHub basta para a aprovação na próxima execução, mesmo sem novo commit.
 
 A nova revisão considera o **diff atual inteiro do PR**, não somente o commit de correção, e fornece o histórico das discussões como contexto obrigatório à LLM. O runner não responde, resolve nem reabre threads antigas automaticamente. A classificação dos achados pode variar entre revisões, mas mudanças de severidade identificável exigem justificativa.
 

@@ -12,10 +12,10 @@ const parse = data => payloads.parseContextualReviewOutput(JSON.stringify(data),
 const build = data => payloads.buildContextualReviewPayload({ commitId: "sha", ...parse(data), context,
   diffHunks: new Map([["src/a.js", [{ start: 10, end: 30 }]]]) });
 
-test("existing medium blocks approval without posting another comment", () => {
+test("existing medium does not block approval but keeps its thread reference", () => {
   const item = { ...assessment(), severity: "medium", severity_change_reason: "Evidence lowers impact" };
   const payload = build(review([item]));
-  assert.equal(payload.event, "REQUEST_CHANGES");
+  assert.equal(payload.event, "APPROVE");
   assert.deepEqual(payload.comments, []);
   assert.match(payload.body, /discussion_r101/);
   assert.doesNotMatch(payload.body, /Texto completo do problema antigo/);
@@ -34,14 +34,15 @@ test("human decision prevents approval and blocker takes precedence", () => {
   assert.equal(build(review([assessment()], [human])).event, "REQUEST_CHANGES");
 });
 
-test("new findings retain inline placement and outside-diff fallback", () => {
+test("new findings outside the diff anchor to a reviewable hunk with their real location", () => {
   const finding = { classification: "new", path: "src/a.js", start_line: 20,
     severity: "low", content: "New issue", rationale: "Different root cause", evidence };
   const payload = build(review([assessment("fixed")], [finding, { ...finding, path: "src/b.js" }]));
   assert.equal(payload.event, "APPROVE");
-  assert.equal(payload.comments.length, 1);
+  assert.equal(payload.comments.length, 2);
   assert.equal(payload.comments[0].line, 20);
-  assert.match(payload.body, /src\/b.js/);
+  assert.deepEqual([payload.comments[1].path, payload.comments[1].line], ["src/a.js", 10]);
+  assert.match(payload.comments[1].body, /src\/b.js:20, fora do trecho alterado/);
 });
 
 test("rejects missing duplicate invented and legacy assessments", () => {

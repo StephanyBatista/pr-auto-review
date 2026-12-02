@@ -19,11 +19,13 @@ import {
   filterEligiblePrs,
   getPrState,
   getCurrentUser,
-  hasUserReviewedCommit,
+  getLastUserReview,
   listOpenPrs,
+  resolveReviewThread,
   submitPrReview,
 } from "./github.js";
-import { buildReviewPrompt, preparePrCheckout, runPiReview } from "./git-cache.js";
+import { buildReviewPrompt, preparePrCheckout, runPiFollowUp, runPiReview } from "./git-cache.js";
+import { buildFollowUpPrompt, parseFollowUpOutput, selectBlockingThreads, threadsFingerprint } from "./follow-up.js";
 import { fetchReviewContext, createContextFile } from "./review-context.js";
 
 const DEFAULT_CONFIG_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "repos.json");
@@ -69,9 +71,11 @@ export async function runAutoReview(opts, deps = {}) {
     createContextFile: contextFile = createContextFile,
     getCurrentUser: getUser = getCurrentUser,
     listOpenPrs: listPrs = listOpenPrs,
-    hasUserReviewedCommit: checkReviewed = hasUserReviewedCommit,
+    getLastUserReview: getLastReview = getLastUserReview,
     preparePrCheckout: prepareCheckout = preparePrCheckout,
     runPiReview: runReview = runPiReview,
+    runPiFollowUp: runFollowUpReview = runPiFollowUp,
+    resolveReviewThread: resolveThread = resolveReviewThread,
     submitPrReview: submitReview = submitPrReview,
     log = console.log,
     errorLog = console.error,
@@ -98,11 +102,9 @@ export async function runAutoReview(opts, deps = {}) {
         const prs = await listPrs(repo);
         const scopedPrs = opts.prFilter ? prs.filter((p) => p.number === opts.prFilter) : prs;
         eligible = await filterEligiblePrs({
-          repo,
           prs: scopedPrs,
           currentUser,
-          state,
-          hasReviewedOnGitHub: (pr) => checkReviewed(repo, pr.number, currentUser, pr.headRefOid),
+          getLastReview: (pr) => getLastReview(repo, pr.number, currentUser),
         });
       } catch (err) {
         const msg = `Failed to query PRs for ${repo}: ${err.message}`;
@@ -111,7 +113,7 @@ export async function runAutoReview(opts, deps = {}) {
         continue;
       }
 
-      for (const pr of eligible) {
+      for (const { pr, mode, reviewCommitId } of eligible) {
         const tag = `${repo}#${pr.number} (${pr.headRefOid.slice(0, 7)})`;
         let privateContext;
         const checkState = state => {
@@ -119,8 +121,60 @@ export async function runAutoReview(opts, deps = {}) {
             throw new Error("PR changed during review; waiting for next run");
           }
         };
+        const approve = async (reason) => {
+          const payload = { commit_id: pr.headRefOid, event: "APPROVE", body: `Automated review: ${reason}.`, comments: [] };
+          if (opts.dryRun) return log(`[dry-run] ${repo}#${pr.number}: SERIA APROVADO — ${reason}`);
+          await submitReview(repo, pr.number, payload);
+          markCommitReviewed(state, repo, pr.number, pr.headRefOid, "APPROVE");
+          writeState(opts.stateDir, state);
+          log(`${repo}#${pr.number}: APROVADO — ${reason}`);
+        };
+        // Follow-up after CHANGES_REQUESTED: no OCR, only the automation's open critical/high threads.
+        const followUp = async () => {
+          const context = await fetchContext(repo, pr.number);
+          const blocking = selectBlockingThreads(context, currentUser);
+          if (blocking.length === 0) return log(`${repo}#${pr.number}: sem threads CRITICAL/HIGH da automação; ignorado`);
+          const open = blocking.filter((t) => !t.isResolved);
+          if (open.length === 0) return approve("todas as threads CRITICAL/HIGH da automação estão resolvidas");
+
+          const key = `${repo}#${pr.number}`;
+          const fingerprint = threadsFingerprint(open);
+          const hasNewCommit = reviewCommitId !== pr.headRefOid;
+          const hasReply = open.some((t) => t.messages.some((m) => m.author.toLowerCase() !== currentUser.toLowerCase()));
+          const checkpoint = state.reviewed[key];
+          if (!hasNewCommit && !hasReply) return;
+          if (checkpoint?.lastCheckedHeadSha === pr.headRefOid && checkpoint?.lastCheckedThreadsFingerprint === fingerprint) return;
+
+          privateContext = contextFile({ version: 1, repo, prNumber: pr.number, openThreads: open });
+          const { workDir } = await prepareCheckout({
+            stateDir: opts.stateDir, repo, prNumber: pr.number,
+            expectedHeadSha: pr.headRefOid, baseRefName: pr.baseRefName,
+          });
+          const prompt = buildFollowUpPrompt({ repo, pr, contextPath: privateContext.filePath });
+          const decisions = parseFollowUpOutput(await runFollowUpReview({ workDir, prompt, model }), open);
+
+          const freshContext = await fetchContext(repo, pr.number);
+          checkState(await getState(repo, pr.number));
+          if (freshContext.fingerprint !== context.fingerprint) {
+            throw new Error("PR discussion changed during review; waiting for next run");
+          }
+          const resolvedIds = new Set(decisions.filter((d) => d.decision === "resolved").map((d) => d.discussion_id));
+          const remaining = open.filter((t) => !resolvedIds.has(t.id));
+          if (opts.dryRun) {
+            return log(`[dry-run] ${repo}#${pr.number}: ${resolvedIds.size} thread(s) seriam resolvidas; ${remaining.length} continuariam abertas`);
+          }
+          for (const t of open) if (resolvedIds.has(t.id)) await resolveThread(t.id.slice("thread:".length));
+          if (remaining.length === 0) return approve("todas as threads CRITICAL/HIGH da automação foram resolvidas");
+          // Silent by design: an unresolved thread gets no new comment; the checkpoint stops re-asking the LLM.
+          state.reviewed[key] = { ...checkpoint, lastCheckedHeadSha: pr.headRefOid, lastCheckedThreadsFingerprint: threadsFingerprint(remaining) };
+          writeState(opts.stateDir, state);
+        };
         try {
           checkState(await getState(repo, pr.number));
+          if (mode === "follow") {
+            await followUp();
+            continue;
+          }
           const context = await fetchContext(repo, pr.number);
           privateContext = contextFile(context);
           const { workDir, diffText } = await prepareCheckout({
