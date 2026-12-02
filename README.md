@@ -1,0 +1,399 @@
+# PR Auto-Review
+
+Automação local para revisar PRs do GitHub usando Node.js, Pi e a skill `open-code-review-delegate` (OCR). O Sheprd agenda as execuções; a LLM analisa cada PR; o código publica os comentários e aplica a regra de aprovação.
+
+> **Atenção:** a execução normal publica reviews reais usando a conta autenticada no `gh`. Pode aprovar PRs ou solicitar alterações sem confirmação individual. Comece sempre com `--dry-run`.
+
+## O que é determinístico e o que a LLM faz?
+
+**Buscar os repositórios e os PRs é responsabilidade do código, não da LLM.**
+
+Uma operação determinística segue regras explícitas: com os mesmos dados e estado, toma a mesma decisão. Por exemplo, `if (pr.isDraft) continue` sempre ignora um draft. Isso não significa que uma chamada de rede nunca falhe ou que os dados no GitHub não mudem.
+
+Já identificar se uma alteração introduz um bug exige interpretação. Esse é o trabalho da LLM, e o resultado pode variar entre execuções.
+
+| Etapa | Responsável | Arquivo ou ferramenta |
+| --- | --- | --- |
+| Definir os repositórios consultados | Código lê a lista configurada; não descobre repositórios sozinho | `repos.json`, `src/state.js` |
+| Buscar PRs abertos | Código executa `gh pr list` | `src/github.js` |
+| Ignorar drafts, PRs próprios e commits já revisados | Código aplica condições e consulta o estado local e o GitHub | `src/github.js`, `src/state.js` |
+| Clonar, atualizar e selecionar o PR | Código executa Git em uma pasta de cache | `src/git-cache.js` |
+| Percorrer os repositórios e PRs, um por vez | Código usa loops com `await` | `src/cli.js` |
+| Obter arquivos revisáveis e regras do OCR durante a análise | Agente do Pi, orientado pela LLM, executa ferramentas determinísticas | `ocr delegate preview`, `ocr delegate rule` |
+| Investigar contexto, identificar problemas e escrever os achados | **LLM**, usando as ferramentas do Pi | Skill `open-code-review-delegate` |
+| Classificar severidade, categoria, arquivo e linha de cada achado | **LLM** | Resposta estruturada da revisão |
+| Validar o formato da resposta e montar os comentários | Código valida o JSON e as posições no diff | `src/review-payload.js` |
+| Escolher entre aprovação e solicitação de alterações | Código aplica a regra às severidades fornecidas pela LLM | `src/review-payload.js` |
+| Publicar o review e registrar o commit revisado | Código executa `gh api` e grava o estado | `src/github.js`, `src/state.js` |
+
+### Fluxo de uma revisão
+
+1. O Node lê `repos.json` e consulta os PRs abertos via `gh`.
+2. Filtra drafts, PRs do usuário autenticado e commits já revisados. A verificação considera tanto `state.json` quanto reviews existentes desse usuário no GitHub.
+3. Para cada PR elegível, prepara um checkout isolado em cache e calcula o diff. Esse diff também serve para determinar onde os comentários inline podem ser posicionados.
+4. Monta o prompt e inicia o Pi com o modelo configurado:
+
+   ```js
+   const rawOutput = await runReview({ workDir, prompt, model });
+   ```
+
+5. Dentro do Pi, a LLM segue a skill: consulta o OCR, lê diffs e arquivos, investiga chamadas relacionadas e produz os achados.
+6. O código recebe e valida uma resposta como esta:
+
+   ```json
+   {
+     "summary": "Encontrado um possível problema.",
+     "findings": [
+       {
+         "path": "src/payment.ts",
+         "start_line": 42,
+         "severity": "medium",
+         "category": "bug",
+         "content": "Este acesso pode falhar quando payment for null."
+       }
+     ]
+   }
+   ```
+
+7. O código escolhe a ação, publica o review (exceto em dry-run), registra o commit e segue para o próximo PR. Uma falha na revisão de um PR é registrada e o loop tenta continuar com os seguintes.
+
+**O Node não executa `ocr delegate` diretamente:** ele inicia o Pi com a skill, e o agente orientado pela LLM executa os comandos. As ferramentas OCR/Git retornam informações seguindo regras; a LLM decide quais consultas fazer durante a investigação e interpreta os resultados.
+
+Nesse modo **delegate**, quem faz a análise inteligente é a LLM do Pi, não uma segunda LLM dentro do OCR. Não é necessário configurar um endpoint de LLM separado no OCR.
+
+### Regra de aprovação
+
+A política é fixa no código:
+
+```js
+const BLOCKING_SEVERITIES = new Set(["critical", "high", "medium"]);
+const hasBlocker = findings.some(f => BLOCKING_SEVERITIES.has(f.severity));
+const event = hasBlocker ? "REQUEST_CHANGES" : "APPROVE";
+```
+
+- Qualquer achado `critical`, `high` ou `medium`: **Request Changes**.
+- Somente achados `low`, ou nenhum achado: **Approve**.
+- Um comentário inline por achado quando a localização pertence ao diff. Achados sem posição válida ficam no resumo do review, sem serem descartados.
+
+**A regra final é determinística, mas os dados que alimentam essa regra vêm da LLM.** A LLM identifica o problema, escreve a explicação e atribui sua severidade; o código transforma isso em uma ação do GitHub.
+
+### Quando há consumo de LLM?
+
+Se não houver PRs elegíveis, o código não inicia uma revisão no Pi. Para cada PR elegível é iniciado um processo do Pi; essa revisão pode envolver várias chamadas ao modelo, intercaladas com comandos OCR e leituras de arquivos. Não é necessariamente uma única chamada por PR.
+
+`--dry-run` também executa a análise completa e consome a cota do modelo. Ele apenas não publica o review nem registra o commit como revisado.
+
+## Arquivos do projeto
+
+| Arquivo | Responsabilidade |
+| --- | --- |
+| `repos.json` | Configuração privada local, ignorada pelo Git |
+| `repos.EXAMPLE.json` | Modelo público de configuração, com repositórios fictícios |
+| `src/cli.js` | Argumentos de linha de comando e orquestração do loop |
+| `src/github.js` | Execução de comandos, consultas ao GitHub, filtros e publicação |
+| `src/git-cache.js` | Checkout isolado, construção do prompt e execução do Pi |
+| `src/review-payload.js` | Leitura do diff, validação do JSON e montagem do review |
+| `src/state.js` | Configuração, persistência de commits revisados e lock entre execuções |
+| `test/` | Testes com `node:test` |
+
+Estado e cache ficam, por padrão, em `~/.local/state/pr-auto-review/`:
+
+- `state.json`: último commit revisado de cada PR, ação e data.
+- `lock.json`: impede execuções simultâneas enquanto o lock é considerado válido.
+- `cache/<owner>__<repo>/`: clones usados para análise. Não coloque trabalho manual nessa pasta: o runner executa checkout forçado e limpeza de arquivos não rastreados nela.
+
+## Onde as revisões são registradas?
+
+O controle local fica, por padrão, em:
+
+```text
+~/.local/state/pr-auto-review/state.json
+```
+
+O `~` representa a pasta pessoal do usuário que executa o runner. O caminho pode ser alterado com `--state-dir`; o exemplo de automação abaixo utiliza o padrão.
+
+Exemplo ilustrativo, com SHA abreviado e data fictícia:
+
+```json
+{
+  "reviewed": {
+    "example-org/payments-api#123": {
+      "headSha": "abc123",
+      "event": "REQUEST_CHANGES",
+      "reviewedAt": "2026-12-02T08:00:00.000Z"
+    }
+  }
+}
+```
+
+- A chave identifica o repositório e o número do PR.
+- `headSha` identifica o commit analisado.
+- `event` registra `APPROVE` ou `REQUEST_CHANGES`.
+- `reviewedAt` registra quando o resultado foi salvo.
+
+O código grava esse registro depois de publicar o review com sucesso. O dry-run não grava revisões nesse arquivo. A gravação utiliza um arquivo temporário e depois o renomeia para `state.json`.
+
+**Esse arquivo guarda somente a última revisão registrada de cada PR**, não o histórico completo nem os textos dos achados. Quando outro commit desse PR é revisado, a entrada é substituída. Os reviews publicados e seus comentários ficam no GitHub; o runner também consulta os reviews do usuário autenticado no GitHub para evitar repetir a análise do mesmo commit, mesmo sem um registro local correspondente.
+
+### Exemplo: PR não aprovado, correção e nova análise
+
+1. A automação revisa o **PR #123**, no commit `abc123`.
+2. Encontra problemas e publica **Request Changes**.
+3. Registra em `state.json` que `abc123` já foi revisado.
+4. O autor corrige os problemas e faz push do commit `def456`.
+5. Como o último commit mudou, o PR volta a ser elegível para a fila nas próximas execuções, dentro do horário configurado, desde que não tenha um review desse usuário no novo commit.
+6. A LLM realiza uma nova revisão:
+   - Sem problemas **Critical/High/Medium**: o código publica **Approve**.
+   - Com problemas bloqueantes: o código publica **Request Changes** novamente.
+7. Após a publicação, a entrada local passa a registrar `def456` e o novo resultado.
+
+Os demais filtros continuam valendo: PR aberto, não draft e não criado pelo usuário autenticado. **Responder ou resolver comentários sem mudar o último commit não dispara uma nova análise.**
+
+A nova revisão considera o **diff atual inteiro do PR**, não somente o commit de correção. O runner não fornece os comentários anteriores como contexto obrigatório à LLM nem resolve automaticamente as threads antigas. A classificação dos achados pode variar entre revisões.
+
+## Instalação do runner
+
+### 1. Pré-requisitos
+
+- macOS com Sheprd instalado em `/Applications/Sheprd.app` para usar o agendamento descrito abaixo.
+- Node.js 24 e npm (versão usada no ambiente atual).
+- Git e GitHub CLI (`gh`).
+- Pi com autenticação no provider escolhido.
+- OCR com suporte a `ocr delegate ... --format json` (v1.9.0 ou mais recente; ambiente atual usa v1.14.6).
+- Skill `open-code-review-delegate` instalada.
+- Permissão para ler os repositórios e publicar reviews com a conta do GitHub.
+
+Se as ferramentas ainda não estiverem instaladas, instale Node.js 24 pelo seu gerenciador de versões e, com Homebrew/npm disponíveis:
+
+```bash
+brew install gh git
+npm install -g @earendil-works/pi-coding-agent @alibaba-group/open-code-review
+```
+
+A skill está no [repositório oficial do OCR](https://github.com/alibaba/open-code-review/tree/HEAD/skills/open-code-review-delegate). Copie a pasta `skills/open-code-review-delegate` desse repositório para `~/.agents/skills/open-code-review-delegate` caso ainda não esteja instalada. Instalar somente o binário `ocr` não substitui essa skill.
+
+O projeto não tem dependências npm externas. Não precisa de `npm install` dentro desta pasta para executar o runner ou os testes.
+
+### 2. Autenticação e caminhos
+
+```bash
+gh auth login
+gh auth status
+pi auth login github-copilot
+pi auth check --provider github-copilot --json
+pi --list-models gpt-6.2-sol
+```
+
+A conta do `gh` será a autora dos reviews. Não use tokens com permissões além das necessárias. O acesso Git também precisa funcionar sem interação (por exemplo, chave SSH carregada se o ambiente reescreve URLs HTTPS para SSH).
+
+**Os caminhos abaixo são exemplos fictícios; ajuste-os para sua instalação:**
+
+- Projeto: `/Users/seu-usuario/Documents/source/pr-auto-review`.
+- Skill: `~/.agents/skills/open-code-review-delegate`. `SKILL_PATH` em `src/git-cache.js` resolve automaticamente a pasta pessoal do usuário.
+- Node/Pi/OCR: `/Users/seu-usuario/.nvm/versions/node/v24.15.0/bin` (exemplo com nvm).
+
+Confira os caminhos reais com `command -v node pi ocr gh`. Ajuste os caminhos do projeto e o `PATH` no script Luau abaixo. Ao atualizar a versão do Node no nvm, confira também o `PATH` do agendamento. Não há instalador que adapte o script Luau automaticamente.
+
+### 3. Obter o projeto e criar sua configuração privada
+
+Na primeira instalação:
+
+```bash
+git clone https://github.com/StephanyBatista/pr-auto-review.git
+cd pr-auto-review
+cp -n repos.EXAMPLE.json repos.json
+```
+
+O `cp -n` não sobrescreve uma configuração local existente. **`repos.json` é ignorado pelo Git e não é publicado.** Somente `repos.EXAMPLE.json`, com dados fictícios, é versionado. Não force a inclusão com `git add -f repos.json` nem copie dados privados para o arquivo de exemplo.
+
+Edite o seu `repos.json` e substitua os repositórios fictícios abaixo pelos que deseja monitorar:
+
+```json
+{
+  "model": "github-copilot/gpt-6.2-sol",
+  "repositories": [
+    "example-org/payments-api",
+    "example-org/data-pipelines"
+  ]
+}
+```
+
+O modelo é passado explicitamente ao Pi com `--model`; essa configuração não usa `router/auto`. Para trocar, informe outro `provider/model` disponível e autenticado no Pi. Se `model` não estiver presente, o padrão é `github-copilot/gpt-6.2-sol`.
+
+### 4. Rodar os testes e o dry-run antes de ativar
+
+```bash
+cd /Users/seu-usuario/Documents/source/pr-auto-review
+npm test
+
+# Um PR específico, sem publicar nada:
+node src/cli.js --dry-run --repo example-org/payments-api --pr 123
+
+# Todos os PRs elegíveis de um repositório, um por vez:
+node src/cli.js --dry-run --repo example-org/payments-api
+
+# Todos os repositórios configurados:
+node src/cli.js --dry-run
+```
+
+O número `123` é apenas um exemplo: escolha um PR aberto e elegível. PRs já revisados no commit atual são ignorados também em dry-run. Sem PRs elegíveis, pode não haver saída no log.
+
+Argumentos disponíveis: `--dry-run`, `--repo owner/repo`, `--pr numero`, `--config caminho/repos.json` e `--state-dir caminho`.
+
+**Sem `--dry-run`, o runner publica reviews reais.**
+
+## Como funciona no Sheprd
+
+O Sheprd utiliza o serviço local `sheprd-automate` para interpretar um arquivo Luau e executar o Node nos horários configurados. Ele não faz a análise do PR nem precisa manter um terminal Node aberto manualmente.
+
+O arquivo é uma **automação pessoal**, fora dos repositórios monitorados:
+
+```text
+~/.config/herdr-automate/automations/pr-auto-review.luau
+```
+
+O agendamento atual tem duas expressões cron:
+
+| Expressão | Horários de início |
+| --- | --- |
+| `*/5 8-17 * * *` | 08:00, 08:05, …, 17:55 |
+| `0,5,10,15,20,25,30 18 * * *` | 18:00, 18:05, …, 18:30 |
+
+Isso vale **todos os dias**, inclusive finais de semana, no **fuso local do Mac**. Não inicia rodadas agendadas fora dessa janela. Uma rodada iniciada até 18:30 pode continuar depois desse horário. O comando Node, executado manualmente, não impõe essa restrição de horário.
+
+Cada rodada percorre os repositórios e os PRs sequencialmente. Enquanto existe uma execução com lock válido, outra execução do runner é ignorada, em vez de iniciar análises em paralelo.
+
+### 1. Criar o arquivo da automação
+
+Em uma instalação nova, crie a pasta:
+
+```bash
+mkdir -p ~/.config/herdr-automate/automations
+```
+
+Salve o conteúdo abaixo em `~/.config/herdr-automate/automations/pr-auto-review.luau`, ajustando os caminhos para sua instalação:
+
+```lua
+herdr.caps { agents_per_run = 0, tokens_per_day = 10_000_000, wall_time = "30m" }
+
+local function review_prs()
+  local r = sh(
+    "PATH=/Users/seu-usuario/.nvm/versions/node/v24.15.0/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin node /Users/seu-usuario/Documents/source/pr-auto-review/src/cli.js",
+    { check = false, timeout = "25m" }
+  )
+  if not r.ok then
+    notify("PR Auto-Review failed — check sheprd-automate logs")
+  end
+end
+
+herdr.cron("*/5 8-17 * * *", { name = "pr-auto-review" }, review_prs)
+herdr.cron("0,5,10,15,20,25,30 18 * * *", { name = "pr-auto-review-evening" }, review_prs)
+```
+
+O `PATH` é explícito porque o serviço em segundo plano não carrega necessariamente o ambiente do seu terminal. A execução é **real**, sem `--dry-run`; se o runner retornar erro, o Sheprd emite uma notificação. Os resultados de aprovação ficam no log, não em uma notificação por PR.
+
+`agents_per_run = 0` refere-se à etapa `agent` do Sheprd, que não é usada aqui. O Pi é iniciado pela etapa `sh` e continua consumindo a cota do provider. Não trate as caps declaradas como garantia de um teto financeiro para chamadas do Pi; acompanhe também o consumo no provider.
+
+Por ser uma automação pessoal, não é necessário usar `repo add` para os repositórios monitorados. A lista monitorada vem do seu `repos.json` local.
+
+### 2. Validar o plano, sem executar reviews
+
+Defina estas variáveis no terminal que usará nos próximos passos:
+
+```bash
+AUTOMATE=/Applications/Sheprd.app/Contents/MacOS/sheprd-automate
+SCRIPT="$HOME/.config/herdr-automate/automations/pr-auto-review.luau"
+
+"$AUTOMATE" check "$SCRIPT"
+```
+
+Confira os dois horários, o caminho do runner, o timeout de 25 minutos e a notificação em caso de falha. `check` não inicia revisões nem publica no GitHub.
+
+### 3. Aprovar manualmente
+
+Após ler o plano, execute em seu próprio terminal (por exemplo, Terminal do macOS ou Ghostty):
+
+```bash
+"$AUTOMATE" approve "$SCRIPT"
+```
+
+A aprovação deve ser feita por uma pessoa, não pelo agente. Se o comando recusar um terminal gerenciado pelo agente, utilize um terminal externo ou o diálogo de aprovação do Sheprd.
+
+**A primeira rodada real pode revisar PRs que já estavam abertos**, desde que sejam elegíveis. O dry-run não os marca como revisados.
+
+### 4. Iniciar e instalar o serviço
+
+Para iniciar o agendador agora:
+
+```bash
+"$AUTOMATE" start
+```
+
+Para mantê-lo iniciando no login e reiniciando após falhas:
+
+```bash
+"$AUTOMATE" install-service
+"$AUTOMATE" status
+```
+
+`install-service` cria `~/Library/LaunchAgents/dev.herdr.automate.plist` e registra o serviço no `launchd` do macOS. O status esperado inclui `daemon running`, `service installed` e a automação `[active]`, com os próximos horários.
+
+A instalação do serviço é feita uma vez por usuário/máquina. Não precisa deixar o comando Node aberto. O Mac precisa estar ligado, acordado, com internet e com as autenticações funcionando.
+
+### 5. Acompanhar, pausar e retomar
+
+Use o caminho completo do script para evitar ambiguidades com o nome da pasta do projeto:
+
+```bash
+"$AUTOMATE" status
+"$AUTOMATE" watch
+"$AUTOMATE" runs "$SCRIPT"
+```
+
+Para inspecionar uma execução, substitua `42` por um ID retornado por `runs`:
+
+```bash
+"$AUTOMATE" runs show 42
+"$AUTOMATE" log 42
+```
+
+Os logs de cada PR revisado mostram somente o resultado:
+
+```text
+example-org/payments-api#123: APROVADO
+example-org/payments-api#124: NÃO APROVADO — alterações solicitadas
+```
+
+Em dry-run, aparece `SERIA APROVADO` ou `NÃO SERIA APROVADO`. Erros continuam visíveis. Uma execução sem PRs elegíveis pode terminar sem linhas de resultado; `Completed` no Sheprd significa que o comando terminou, não que algum PR foi aprovado.
+
+```bash
+# Pausar novos agendamentos (não interrompe uma rodada já em andamento):
+"$AUTOMATE" pause "$SCRIPT"
+
+# Retomar:
+"$AUTOMATE" resume "$SCRIPT"
+
+# Interromper uma execução específica, se necessário:
+"$AUTOMATE" stop 42
+```
+
+### 6. Alterar a configuração depois de instalar
+
+- **Modelo ou repositórios:** edite `repos.json`. As próximas execuções leem os novos valores; não precisa reiniciar nem aprovar novamente o Luau.
+- **Código JavaScript do runner:** é carregado novamente a cada execução. Uma rodada já em andamento mantém o código que carregou ao iniciar.
+- **Horários, caminhos ou comandos no `.luau`:** execute `check` e faça uma nova aprovação manual. Alterar o arquivo invalida a aprovação anterior.
+- **Não apague `state.json` para forçar revisões sem avaliar o impacto:** o estado e os reviews no GitHub evitam repetições.
+
+## Limitações e cuidados
+
+- A regra de aprovação é confiável apenas na medida em que os achados e as severidades da LLM forem corretos. Ela pode ignorar um bug ou produzir um falso positivo.
+- A validação do JSON garante formato, **não** prova que todos os arquivos foram revisados ou que os comandos OCR foram executados corretamente. A cobertura descrita no resumo é fornecida pelo agente.
+- O runner não exige CI verde nem executa uma suíte fixa de testes dos repositórios antes de aprovar. A análise pode usar ferramentas, mas isso não substitui uma política determinística de CI.
+- A pasta de cache isola os checkouts, **não é um sandbox de segurança**. A LLM usa ferramentas do Pi; o prompt pede para não editar arquivos, mas isso não é uma restrição de permissões do sistema. Use apenas em repositórios confiáveis e respeite a política da empresa para envio de código ao provider.
+- A listagem atual pede no máximo **50 PRs abertos por repositório**. Acima disso, a implementação precisará de paginação para cobrir todos.
+- A descrição do PR incluída no prompt é limitada aos primeiros 1.500 caracteres.
+- Cada revisão no Pi tem timeout de **10 minutos**. A etapa `sh` do Sheprd tem timeout de **25 minutos** para a rodada inteira. Uma fila grande pode ficar incompleta; commits já registrados são ignorados nas próximas rodadas, mas falhas repetidas no início da fila podem atrasar os seguintes.
+- O lock é recuperado quando o PID não existe ou quando sua idade passa de 30 minutos. Não inicie rodadas manuais muito longas concorrentes com o agendamento.
+- Erros de comando, timeout ou JSON inválido impedem a publicação pelo fluxo normal daquele PR. Isso não transforma um JSON válido com análise incompleta em uma falha automática.
+- O runner não oferece monitoramento em tempo real da análise da LLM. O resultado aparece ao terminar cada revisão.
+- A autenticação do serviço pode diferir da do terminal. Se houver erro, confira o `PATH`, as credenciais do `gh`/Pi e o acesso Git sem interação. O serviço não deve depender apenas de uma variável temporária exportada em um terminal.

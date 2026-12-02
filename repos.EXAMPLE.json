@@ -1,0 +1,7 @@
+{
+  "model": "github-copilot/gpt-6.2-sol",
+  "repositories": [
+    "example-org/payments-api",
+    "example-org/data-pipelines"
+  ]
+}

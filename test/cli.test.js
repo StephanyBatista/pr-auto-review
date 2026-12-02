@@ -1,0 +1,268 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { parseArgs, runAutoReview } from "../src/cli.js";
+import { acquireLock, readState } from "../src/state.js";
+
+test("parseArgs parses --dry-run, --repo, --pr, --config, --state-dir", () => {
+  const opts = parseArgs(["--dry-run", "--repo", "org/a", "--pr", "12", "--config", "/tmp/c.json", "--state-dir", "/tmp/s"]);
+  assert.equal(opts.dryRun, true);
+  assert.equal(opts.repoFilter, "org/a");
+  assert.equal(opts.prFilter, 12);
+  assert.equal(opts.configPath, "/tmp/c.json");
+  assert.equal(opts.stateDir, "/tmp/s");
+});
+
+test("runAutoReview posts review and persists state on valid pi output, and never approves or persists on invalid output", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-cli-"));
+  const cfg = path.join(dir, "repos.json");
+  fs.writeFileSync(cfg, JSON.stringify({ repositories: ["org/repo"] }));
+
+  const submitted = [];
+  const result = await runAutoReview(
+    { configPath: cfg, stateDir: dir, dryRun: false },
+    {
+      getCurrentUser: async () => "ExampleReviewer",
+      listOpenPrs: async () => [
+        { number: 1, title: "Good PR", body: "", url: "u1", isDraft: false, author: { login: "alice" }, headRefOid: "sha1", baseRefName: "main", headRefName: "f1" },
+        { number: 2, title: "Broken Pi PR", body: "", url: "u2", isDraft: false, author: { login: "bob" }, headRefOid: "sha2", baseRefName: "main", headRefName: "f2" },
+      ],
+      hasUserReviewedCommit: async () => false,
+      preparePrCheckout: async () => ({
+        workDir: dir,
+        diffText: "diff --git a/a.js b/a.js\n+++ b/a.js\n@@ -1,1 +1,2 @@\n line1\n+line2\n",
+      }),
+      runPiReview: async ({ prompt }) => {
+        if (prompt.includes("PR #1")) {
+          return '```json\n{"summary":"Clean","findings":[]}\n```';
+        }
+        return "not valid json output";
+      },
+      submitPrReview: async (repo, prNumber, payload) => {
+        submitted.push({ repo, prNumber, payload });
+      },
+      log: () => {},
+      errorLog: () => {},
+    }
+  );
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reviewed, 1);
+  assert.equal(result.errors.length, 1);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].prNumber, 1);
+  assert.equal(submitted[0].payload.event, "APPROVE");
+
+  const state = readState(dir);
+  assert.equal(state.reviewed["org/repo#1"].headSha, "sha1");
+  assert.equal(state.reviewed["org/repo#2"], undefined);
+});
+
+test("runAutoReview dry-run uses the configured model without posting or writing state", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-dry-"));
+  const cfg = path.join(dir, "repos.json");
+  fs.writeFileSync(cfg, JSON.stringify({
+    repositories: ["org/repo"],
+    model: "github-copilot/gpt-6.2-sol",
+  }));
+
+  let reviewModel;
+  let submitCalled = false;
+  const result = await runAutoReview(
+    { configPath: cfg, stateDir: dir, dryRun: true },
+    {
+      getCurrentUser: async () => "ExampleReviewer",
+      listOpenPrs: async () => [
+        { number: 5, title: "Test", body: "", url: "u", isDraft: false, author: { login: "alice" }, headRefOid: "sha5", baseRefName: "main", headRefName: "f" },
+      ],
+      hasUserReviewedCommit: async () => false,
+      preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
+      runPiReview: async ({ model }) => {
+        reviewModel = model;
+        return '```json\n{"summary":"ok","findings":[]}\n```';
+      },
+      submitPrReview: async () => {
+        submitCalled = true;
+      },
+      log: () => {},
+      errorLog: () => {},
+    }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.reviewed, 1);
+  assert.equal(submitCalled, false);
+  assert.equal(reviewModel, "github-copilot/gpt-6.2-sol");
+  assert.deepEqual(readState(dir).reviewed, {});
+});
+
+for (const scenario of [
+  { name: "approval", findings: [], dryRun: false, expected: "org/repo#7: APROVADO" },
+  {
+    name: "requested changes",
+    findings: [{ path: "a.js", severity: "medium", content: "Issue details should not appear in the log" }],
+    dryRun: false,
+    expected: "org/repo#7: NÃO APROVADO — alterações solicitadas",
+  },
+  { name: "simulated approval", findings: [], dryRun: true, expected: "[dry-run] org/repo#7: SERIA APROVADO" },
+  {
+    name: "simulated requested changes",
+    findings: [{ path: "a.js", severity: "high", content: "Issue details should not appear in the log" }],
+    dryRun: true,
+    expected: "[dry-run] org/repo#7: NÃO SERIA APROVADO — alterações seriam solicitadas",
+  },
+  { name: "submission error", findings: [], dryRun: false, failSubmission: true },
+]) {
+  test(`runAutoReview logs only the final result for ${scenario.name}`, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-result-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const cfg = path.join(dir, "repos.json");
+    fs.writeFileSync(cfg, JSON.stringify({ repositories: ["org/repo"] }));
+    const messages = [];
+    const errors = [];
+
+    const result = await runAutoReview(
+      { configPath: cfg, stateDir: dir, dryRun: scenario.dryRun },
+      {
+        getCurrentUser: async () => "ExampleReviewer",
+        listOpenPrs: async () => [{
+          number: 7, title: "PR title", body: "", url: "https://github.com/org/repo/pull/7",
+          isDraft: false, author: { login: "alice" }, headRefOid: "sha7",
+          baseRefName: "main", headRefName: "feature",
+        }],
+        hasUserReviewedCommit: async () => false,
+        preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
+        runPiReview: async () => JSON.stringify({ summary: "Review details", findings: scenario.findings }),
+        submitPrReview: async () => {
+          assert.equal(scenario.dryRun, false);
+          assert.deepEqual(messages, [], "Do not log an approval before GitHub accepts it");
+          if (scenario.failSubmission) throw new Error("GitHub unavailable");
+        },
+        log: (message) => messages.push(message),
+        errorLog: (message) => errors.push(message),
+      }
+    );
+
+    assert.equal(result.ok, !scenario.failSubmission);
+    assert.deepEqual(messages, scenario.expected ? [scenario.expected] : []);
+    if (scenario.failSubmission) {
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /GitHub unavailable/);
+      assert.deepEqual(readState(dir).reviewed, {});
+    } else {
+      assert.deepEqual(errors, []);
+    }
+  });
+}
+
+for (const failSecond of [false, true]) {
+  const name = failSecond
+    ? "runAutoReview continues the sequential PR loop after a review fails"
+    : "runAutoReview reviews all eligible PRs one at a time";
+  test(name, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-loop-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const cfg = path.join(dir, "repos.json");
+    fs.writeFileSync(cfg, JSON.stringify({ repositories: ["org/repo"] }));
+    const events = [];
+    let active = 0;
+    let maxActive = 0;
+
+    const result = await runAutoReview(
+      { configPath: cfg, stateDir: dir, dryRun: false },
+      {
+        getCurrentUser: async () => "ExampleReviewer",
+        listOpenPrs: async () => [1, 2, 3].map(number => ({
+          number, title: `PR ${number}`, body: "", url: `https://github.com/org/repo/pull/${number}`,
+          isDraft: false, author: { login: "alice" }, headRefOid: `sha${number}`,
+          baseRefName: "main", headRefName: `feature-${number}`,
+        })),
+        hasUserReviewedCommit: async () => false,
+        preparePrCheckout: async ({ prNumber }) => {
+          events.push(`checkout:${prNumber}`);
+          return { workDir: path.join(dir, String(prNumber)), diffText: "" };
+        },
+        runPiReview: async ({ workDir }) => {
+          const number = path.basename(workDir);
+          events.push(`start:${number}`);
+          maxActive = Math.max(maxActive, ++active);
+          await new Promise(resolve => setImmediate(resolve));
+          active--;
+          events.push(`end:${number}`);
+          if (failSecond && number === "2") throw new Error("Review failed");
+          return JSON.stringify({ summary: "Reviewed", findings: [] });
+        },
+        submitPrReview: async (_repo, number) => {
+          events.push(`submit:${number}`);
+        },
+        log: () => {},
+        errorLog: () => {},
+      }
+    );
+
+    assert.equal(maxActive, 1);
+    assert.deepEqual(events, failSecond ? [
+      "checkout:1", "start:1", "end:1", "submit:1",
+      "checkout:2", "start:2", "end:2",
+      "checkout:3", "start:3", "end:3", "submit:3",
+    ] : [
+      "checkout:1", "start:1", "end:1", "submit:1",
+      "checkout:2", "start:2", "end:2", "submit:2",
+      "checkout:3", "start:3", "end:3", "submit:3",
+    ]);
+    assert.equal(result.reviewed, failSecond ? 2 : 3);
+    assert.equal(result.errors.length, failSecond ? 1 : 0);
+    assert.equal(result.ok, !failSecond);
+    assert.deepEqual(Object.keys(readState(dir).reviewed), failSecond
+      ? ["org/repo#1", "org/repo#3"]
+      : ["org/repo#1", "org/repo#2", "org/repo#3"]);
+  });
+}
+
+test("runAutoReview skips cleanly when another live process holds the lock", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-locked-"));
+  const cfg = path.join(dir, "repos.json");
+  fs.writeFileSync(cfg, JSON.stringify({ repositories: ["org/repo"] }));
+  acquireLock(dir, { pid: process.pid });
+
+  const result = await runAutoReview(
+    { configPath: cfg, stateDir: dir, dryRun: false },
+    { log: () => {}, errorLog: () => {} }
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.skippedLock, true);
+  assert.equal(result.reviewed, 0);
+});
+
+test("runAutoReview continues to remaining repos when checking existing reviews fails for one repo", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-err-"));
+  const cfg = path.join(dir, "repos.json");
+  fs.writeFileSync(cfg, JSON.stringify({ repositories: ["org/bad", "org/good"] }));
+
+  const submitted = [];
+  const result = await runAutoReview(
+    { configPath: cfg, stateDir: dir, dryRun: false },
+    {
+      getCurrentUser: async () => "ExampleReviewer",
+      listOpenPrs: async (repo) => [
+        { number: 1, title: repo, body: "", url: "u", isDraft: false, author: { login: "alice" }, headRefOid: "sha1", baseRefName: "main", headRefName: "f" },
+      ],
+      hasUserReviewedCommit: async (repo) => {
+        if (repo === "org/bad") throw new Error("network timeout");
+        return false;
+      },
+      preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
+      runPiReview: async () => '```json\n{"summary":"ok","findings":[]}\n```',
+      submitPrReview: async (repo, prNumber, payload) => submitted.push({ repo, prNumber, payload }),
+      log: () => {},
+      errorLog: () => {},
+    }
+  );
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reviewed, 1);
+  assert.equal(result.errors.length, 1);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].repo, "org/good");
+});
