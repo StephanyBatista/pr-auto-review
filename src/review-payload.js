@@ -124,6 +124,83 @@ export function parsePiReviewOutput(rawOutput) {
   return { summary, findings };
 }
 
+function nonempty(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+export function parseContextualReviewOutput(rawOutput, context) {
+  if (!Array.isArray(context?.discussions)) throw new Error("Review context is required");
+  const parsed = JSON.parse(extractJsonText(rawOutput));
+  if (parsed?.version !== 2 || !nonempty(parsed.summary)
+    || !Array.isArray(parsed.findings) || !Array.isArray(parsed.assessments)) {
+    throw new Error("Expected review contract version 2 with findings and assessments");
+  }
+  const discussions = new Map(context.discussions.map(d => [d.id, d]));
+  const seen = new Set();
+  function item(value, historical) {
+    if (!value || !nonempty(value.rationale) || !Array.isArray(value.evidence)) {
+      throw new Error("Invalid assessment rationale or evidence");
+    }
+    const allowed = historical
+      ? ["existing", "fixed", "clarified", "needs_human", "not_a_finding"]
+      : ["new", "needs_human"];
+    if (!allowed.includes(value.classification)) throw new Error("Invalid finding classification");
+    let discussion;
+    if (historical) {
+      discussion = discussions.get(value.discussion_id);
+      if (!discussion || seen.has(value.discussion_id)) throw new Error("Unknown or duplicate discussion reference");
+      seen.add(value.discussion_id);
+    } else if (value.discussion_id !== undefined || value.related_ids !== undefined) {
+      throw new Error("New findings cannot reference existing discussions");
+    }
+    const active = ["new", "existing"].includes(value.classification);
+    const needsEvidence = active || ["fixed", "clarified"].includes(value.classification)
+      || (value.classification === "not_a_finding" && discussion?.previousSeverity);
+    if (needsEvidence && value.evidence.length === 0) throw new Error("Code evidence is required");
+    for (const e of value.evidence) {
+      if (!nonempty(e?.path) || !Number.isInteger(e.line) || e.line < 1 || !nonempty(e.explanation)) {
+        throw new Error("Invalid code evidence");
+      }
+    }
+    const severity = typeof value.severity === "string" ? value.severity.toLowerCase() : undefined;
+    if ((active && !VALID_SEVERITIES.has(severity)) || (severity !== undefined && !VALID_SEVERITIES.has(severity))) {
+      throw new Error("Invalid finding severity");
+    }
+    if (value.classification === "existing" && discussion.previousSeverity
+      && severity !== discussion.previousSeverity && !nonempty(value.severity_change_reason)) {
+      throw new Error("Changing historical severity requires a reason");
+    }
+    if (!historical && (!nonempty(value.content) || (value.classification === "new" && !nonempty(value.path)))) {
+      throw new Error("New findings require content and path");
+    }
+    return { ...value, severity,
+      start_line: parseOptionalLine(value.start_line, "start_line"),
+      end_line: parseOptionalLine(value.end_line, "end_line") };
+  }
+  const findings = parsed.findings.map(v => item(v, false));
+  const assessments = parsed.assessments.map(v => item(v, true));
+  if (seen.size !== discussions.size) throw new Error("Missing historical assessments");
+  return { version: 2, summary: parsed.summary, findings, assessments };
+}
+
+export function buildContextualReviewPayload({ commitId, findings, assessments, context, diffHunks }) {
+  const active = [...findings.filter(f => f.classification === "new"),
+    ...assessments.filter(a => a.classification === "existing")];
+  const human = [...findings, ...assessments].filter(a => a.classification === "needs_human");
+  const event = active.some(a => BLOCKING_SEVERITIES.has(a.severity))
+    ? "REQUEST_CHANGES" : human.length ? "COMMENT" : "APPROVE";
+  const payload = buildGitHubReviewPayload({ commitId, diffHunks,
+    summary: `Automated review: ${findings.filter(f => f.classification === "new").length} new findings; ${assessments.filter(a => a.classification === "existing").length} existing findings; ${human.length} human decisions.`,
+    findings: findings.filter(f => f.classification === "new") });
+  payload.event = event;
+  const byId = new Map(context.discussions.map(d => [d.id, d]));
+  const urls = [...new Set(assessments.filter(a => a.classification === "existing").map(a => byId.get(a.discussion_id).url))];
+  if (urls.length) payload.body += "\n\n### Existing findings\n" + urls.map(url => `- ${url}`).join("\n");
+  if (human.length) payload.body += "\n\n### Human decision required\n" + human.map(a =>
+    `- ${a.rationale}${a.discussion_id ? ` (${byId.get(a.discussion_id).url})` : ""}`).join("\n");
+  return payload;
+}
+
 function formatFindingBody(finding) {
   const sev = `[${finding.severity.toUpperCase()}]`;
   const cat = finding.category ? ` (${finding.category})` : "";
