@@ -1,19 +1,19 @@
 # LLM Cost Reporting Design
 
 **Date:** 2026-12-04
-**Status:** Awaiting user approval
+**Status:** Approved (updated with user requirement to also show the model used)
 **Size:** Small change
 
 ## Intent and Why
 
-Show how much USD money was spent running Pi's LLMs, both in the runner logs (per PR and total at the end of a run) and in the GitHub review summary comment for each review.
+Show how much USD money was spent running Pi's LLMs and which model was used, both in the runner logs (per PR and total at the end of a run) and in the GitHub review summary comment for each review.
 
 ## Goals, Non-Goals, and Anti-Goals
 
 - **Goals:**
-  - Read Pi's reported USD cost (`usage.cost.total`) for every completed `runPiReview` and `runPiFollowUp` invocation.
-  - Show the PR's LLM spend on its log line and print the run's total LLM spend at the end of `runAutoReview` (including `--dry-run`, follow-ups, and runs where post-LLM parsing or GitHub submission fails).
-  - Append that single review's LLM spend to the GitHub review summary comment (`payload.body` for OCR reviews and `approve()` review body for follow-up approvals).
+  - Read Pi's reported USD cost (`usage.cost.total`) and used model (`provider` + `responseModel ?? model`, falling back to configured `model`) for every completed `runPiReview` and `runPiFollowUp` invocation.
+  - Show the PR's LLM spend and model on its log line and print the run's total LLM spend and model(s) used at the end of `runAutoReview` (including `--dry-run`, follow-ups, and runs where post-LLM parsing or GitHub submission fails).
+  - Append that single review's LLM spend and model used to the GitHub review summary comment (`payload.body` for OCR reviews and `approve()` review body for follow-up approvals).
 - **Non-Goals / Anti-Goals:**
   - Do not accumulate or persist per-PR costs across separate runs in `state.json` (GitHub comments show the cost of that single review only).
   - Do not post GitHub comments when a follow-up check leaves threads `still_open` (keep unresolved follow-ups silent on GitHub; log cost locally only).
@@ -36,14 +36,16 @@ Show how much USD money was spent running Pi's LLMs, both in the runner logs (pe
 
 ## Design Decisions
 
-- **Return shape (`src/git-cache.js`):** `runPiReview` and `runPiFollowUp` return `{ output, costUsd }` (defaulting `costUsd` to `0` if usage fields are absent/non-numeric, and `totalCostUsd` in `runAutoReview`'s return value `{ ok, reviewed, totalCostUsd, errors }`).
+- **Return shape (`src/git-cache.js`):** `runPiReview` and `runPiFollowUp` return `{ output, costUsd, model }` (defaulting `costUsd` to `0` if usage fields are absent/non-numeric, and `model` to the Pi-reported `provider/responseModel` or `provider/model` when present, falling back to the requested `model`). `runAutoReview` returns `{ ok, reviewed, totalCostUsd, modelsUsed, errors }`.
 - **USD formatting:** Format amounts with 4 decimal places (`$0.0000`, e.g., `$0.0421`) so small follow-up checks remain visible without rounding to `$0.00`.
-- **GitHub review body (`src/review-payload.js`, `src/cli.js`):** Append `\n\nLLM spend: $X.XXXX` at the end of `payload.body` when `costUsd` is passed (including `$0.0000` on fast-path approvals that made zero LLM calls).
+- **GitHub review body (`src/review-payload.js`, `src/cli.js`):**
+  - When an LLM ran: append `\n\nLLM spend: $X.XXXX (<model>)` at the end of `payload.body`.
+  - On fast-path approvals that made zero LLM calls: append `\n\nLLM spend: $0.0000 (no LLM call)`.
 - **Runner logs (`src/cli.js`):**
-  - Include `(LLM: $X.XXXX)` on PR result lines where Pi ran or a review was posted/simulated (skip the `sem threads CRITICAL/HIGH da automação; ignorado` line since no LLM or review ran).
-  - For non-dry-run follow-ups where threads remain `still_open`, log `${repo}#${pr.number}: ${resolvedIds.size} thread(s) resolvida(s); ${remaining.length} continuam abertas (LLM: $X.XXXX)` locally while keeping GitHub silent.
-  - Count `costUsd` into the run total immediately when `runReview` or `runFollowUpReview` returns, so post-LLM validation or GitHub submission errors still include that spend in the run total.
-  - At the end of `runAutoReview`, if `llmCalls > 0 || reviewed > 0`, log `Total LLM spend: $X.XXXX`.
+  - Include `(LLM: $X.XXXX, <model>)` on PR result lines where Pi ran, and `(LLM: $0.0000, no LLM call)` on fast-path approvals (skip the `sem threads CRITICAL/HIGH da automação; ignorado` line since no LLM or review ran).
+  - For non-dry-run follow-ups where threads remain `still_open`, log `${repo}#${pr.number}: ${resolvedIds.size} thread(s) resolvida(s); ${remaining.length} continuam abertas (LLM: $X.XXXX, <model>)` locally while keeping GitHub silent.
+  - Count `costUsd` and the used `model` into the run total immediately when `runReview` or `runFollowUpReview` returns, so post-LLM validation or GitHub submission errors still include that spend and model in the run total.
+  - At the end of `runAutoReview`, if `llmCalls > 0 || reviewed > 0`, log `Total LLM spend: $X.XXXX (<models>)` (joining unique used models with `, `, or `no LLM call` if only fast-path approvals ran).
 
 ## Left to Implementation
 
