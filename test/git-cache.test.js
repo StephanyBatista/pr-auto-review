@@ -7,7 +7,9 @@ import {
   repoCacheDir,
   preparePrCheckout,
   buildReviewPrompt,
+  parsePiJsonOutput,
   runPiReview,
+  runPiFollowUp,
   SKILL_PATH,
 } from "../src/git-cache.js";
 
@@ -67,11 +69,97 @@ test("preparePrCheckout clones when missing, force-fetches PR ref, detaches HEAD
   assert.match(result.diffText, /diff --git/);
 });
 
-test("runPiReview passes the selected model explicitly with the review skill", async () => {
+function jsonl(events) {
+  return events.map((e) => JSON.stringify(e)).join("\n") + "\n";
+}
+
+test("parsePiJsonOutput sums authoritative usage costs, returns final assistant text and response model, and ignores message_update and agent_end", () => {
+  const stream = [
+    JSON.stringify({ type: "session", version: 3, id: "s1" }),
+    JSON.stringify({ type: "message_update", usage: { cost: { total: 9.99 } }, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "hi" } }),
+    JSON.stringify({ type: "message_end", message: { role: "user", content: "prompt" } }),
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "github-copilot",
+        model: "gpt-6.2-sol",
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: "t1", name: "bash", arguments: {} }],
+        usage: { cost: { total: 0.01 } },
+      },
+    }),
+    JSON.stringify({ type: "message_end", message: { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [], isError: false, usage: { cost: { total: 0.002 } } } }),
+    JSON.stringify({ type: "compaction_end", reason: "threshold", result: { summary: "s", usage: { cost: { total: 0.003 } } }, aborted: false }),
+    JSON.stringify({ type: "entry_appended", entry: { type: "usage", provider: "github-copilot", model: "gpt-6.2-sol", usage: { cost: { total: 0.004 } } } }),
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "github-copilot",
+        model: "gpt-6.2-sol",
+        responseModel: "gpt-6.2-sol-2026",
+        stopReason: "stop",
+        content: [
+          { type: "thinking", thinking: "internal" },
+          { type: "text", text: "First\u2028part" },
+          { type: "text", text: "Second part" },
+        ],
+        usage: { cost: { total: 0.02 } },
+      },
+    }),
+    JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", usage: { cost: { total: 50 } } }], willRetry: false }),
+  ].join("\r\n") + "\r\n";
+
+  const result = parsePiJsonOutput(stream, "github-copilot/gpt-6.2-sol");
+  assert.equal(result.output, "First\u2028part\nSecond part");
+  assert.ok(Math.abs(result.costUsd - 0.039) < 1e-9);
+  assert.equal(result.model, "github-copilot/gpt-6.2-sol-2026");
+});
+
+test("parsePiJsonOutput falls back to requested model and zero cost when usage or model metadata is missing", () => {
+  const stream = jsonl([
+    { type: "entry_appended", entry: { type: "usage", usage: { cost: { total: -5 } } } },
+    { type: "compaction_end", result: { usage: { cost: { total: Number.NaN } } } },
+    { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] } },
+  ]);
+  assert.deepEqual(parsePiJsonOutput(stream, "openai/gpt-5"), {
+    output: "ok",
+    costUsd: 0,
+    model: "openai/gpt-5",
+  });
+  assert.equal(parsePiJsonOutput(stream).model, null);
+});
+
+test("parsePiJsonOutput rejects missing assistant message, error/aborted/length stopReason, and invalid JSON", () => {
+  assert.throws(() => parsePiJsonOutput(""), /assistant/i);
+  assert.throws(() => parsePiJsonOutput(jsonl([{ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "rate limit", content: [] } }])), /rate limit/);
+  assert.throws(() => parsePiJsonOutput(jsonl([{ type: "message_end", message: { role: "assistant", stopReason: "aborted", content: [] } }])), /aborted/);
+  assert.throws(() => parsePiJsonOutput(jsonl([{ type: "message_end", message: { role: "assistant", stopReason: "length", content: [{ type: "text", text: "cut" }] } }])), /truncated|length/i);
+  assert.throws(() => parsePiJsonOutput("{not valid json\n"), /JSON|SyntaxError|Expected/i);
+});
+
+test("runPiReview passes the selected model explicitly in json mode with the review skill", async () => {
   const calls = [];
   const exec = async (cmd, args, opts) => {
     calls.push({ cmd, args, opts });
-    return { stdout: '```json\n{"summary":"ok","findings":[]}\n```' };
+    const modelFlag = args[args.indexOf("--model") + 1];
+    const [provider, model] = modelFlag.split("/");
+    return {
+      stdout: jsonl([
+        {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider,
+            model,
+            stopReason: "stop",
+            content: [{ type: "text", text: '```json\n{"summary":"ok","findings":[]}\n```' }],
+            usage: { cost: { total: 0.0125 } },
+          },
+        },
+      ]),
+    };
   };
   const prompt = buildReviewPrompt({
     repo: "example-org/payments-api",
@@ -83,13 +171,54 @@ test("runPiReview passes the selected model explicitly with the review skill", a
 
   const out = await runPiReview({ workDir: "/tmp/work", prompt, model: "github-copilot/gpt-6.2-sol", timeoutMs: 60_000, exec });
   assert.equal(calls[0].args[calls[0].args.indexOf("--model") + 1], "github-copilot/gpt-6.2-sol");
+  assert.equal(calls[0].args[calls[0].args.indexOf("--mode") + 1], "json");
   assert.equal(calls[0].cmd, "pi");
   assert.ok(calls[0].args.includes("-p"));
   assert.ok(calls[0].args.includes("--no-session"));
+  assert.ok(calls[0].args.includes("--no-context-files"));
   assert.ok(calls[0].args.includes(SKILL_PATH));
   assert.equal(calls[0].opts.cwd, "/tmp/work");
-  assert.match(out, /findings/);
+  assert.match(out.output, /findings/);
+  assert.equal(out.costUsd, 0.0125);
+  assert.equal(out.model, "github-copilot/gpt-6.2-sol");
 
-  await runPiReview({ workDir: "/tmp/work", prompt, model: "anthropic/claude-opus-5-5", exec });
+  const second = await runPiReview({ workDir: "/tmp/work", prompt, model: "anthropic/claude-opus-5-5", exec });
   assert.equal(calls[1].args[calls[1].args.indexOf("--model") + 1], "anthropic/claude-opus-5-5");
+  assert.equal(second.model, "anthropic/claude-opus-5-5");
+});
+
+test("runPiFollowUp runs pi in json mode without the OCR skill", async () => {
+  const calls = [];
+  const exec = async (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    return {
+      stdout: jsonl([
+        {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "github-copilot",
+            model: "gpt-6.2-sol",
+            stopReason: "stop",
+            content: [{ type: "text", text: '{"version":1,"resolutions":[]}' }],
+            usage: { cost: { total: 0.0035 } },
+          },
+        },
+      ]),
+    };
+  };
+
+  const out = await runPiFollowUp({ workDir: "/tmp/work", prompt: "check threads", model: "github-copilot/gpt-6.2-sol", exec });
+  assert.equal(calls[0].cmd, "pi");
+  assert.equal(calls[0].args[calls[0].args.indexOf("--mode") + 1], "json");
+  assert.ok(calls[0].args.includes("-p"));
+  assert.ok(calls[0].args.includes("--no-session"));
+  assert.ok(calls[0].args.includes("--no-context-files"));
+  assert.equal(calls[0].args.includes("--skill"), false);
+  assert.equal(calls[0].opts.cwd, "/tmp/work");
+  assert.deepEqual(out, {
+    output: '{"version":1,"resolutions":[]}',
+    costUsd: 0.0035,
+    model: "github-copilot/gpt-6.2-sol",
+  });
 });

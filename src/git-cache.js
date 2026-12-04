@@ -95,20 +95,68 @@ export function buildReviewPrompt({ repo, pr, baseRefName, contextPath }) {
   ].join("\n");
 }
 
+function costOf(usage) {
+  const total = usage?.cost?.total;
+  return typeof total === "number" && Number.isFinite(total) && total >= 0 ? total : 0;
+}
+
+export function parsePiJsonOutput(stdout, fallbackModel = null) {
+  let costUsd = 0;
+  let lastAssistant = null;
+
+  for (const rawLine of String(stdout ?? "").split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!line.trim()) continue;
+    const event = JSON.parse(line);
+    if (event?.type === "message_end") {
+      if (event.message?.role === "assistant") {
+        lastAssistant = event.message;
+        costUsd += costOf(event.message.usage);
+      } else if (event.message?.role === "toolResult") {
+        costUsd += costOf(event.message.usage);
+      }
+    } else if (event?.type === "compaction_end") {
+      costUsd += costOf(event.result?.usage);
+    } else if (event?.type === "entry_appended"
+      && ["usage", "branch_summary", "compaction"].includes(event.entry?.type)) {
+      costUsd += costOf(event.entry.usage);
+    }
+  }
+
+  if (!lastAssistant) throw new Error("Pi JSON output contained no assistant message");
+  if (lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted") {
+    throw new Error(lastAssistant.errorMessage || `Pi request ${lastAssistant.stopReason}`);
+  }
+  if (lastAssistant.stopReason === "length") {
+    throw new Error("Pi response was truncated: the model reached its output token limit.");
+  }
+
+  const output = (Array.isArray(lastAssistant.content) ? lastAssistant.content : [])
+    .filter((c) => c?.type === "text" && typeof c.text === "string")
+    .map((c) => c.text)
+    .join("\n");
+  const modelId = lastAssistant.responseModel || lastAssistant.model;
+  const usedModel = lastAssistant.provider && modelId
+    ? `${lastAssistant.provider}/${modelId}`
+    : modelId || fallbackModel;
+
+  return { output, costUsd, model: usedModel ?? null };
+}
+
 export async function runPiReview({ workDir, prompt, model, timeoutMs = 10 * 60_000, exec = runCommand }) {
   const { stdout } = await exec(
     "pi",
-    ["-p", "--no-session", "--no-context-files", "--model", model, "--skill", SKILL_PATH, prompt],
+    ["-p", "--mode", "json", "--no-session", "--no-context-files", "--model", model, "--skill", SKILL_PATH, prompt],
     { cwd: workDir, timeoutMs }
   );
-  return stdout;
+  return parsePiJsonOutput(stdout, model);
 }
 
 export async function runPiFollowUp({ workDir, prompt, model, timeoutMs = 10 * 60_000, exec = runCommand }) {
   const { stdout } = await exec(
     "pi",
-    ["-p", "--no-session", "--no-context-files", "--model", model, prompt],
+    ["-p", "--mode", "json", "--no-session", "--no-context-files", "--model", model, prompt],
     { cwd: workDir, timeoutMs }
   );
-  return stdout;
+  return parsePiJsonOutput(stdout, model);
 }
