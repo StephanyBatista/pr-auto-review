@@ -379,3 +379,50 @@ test("runAutoReview sums cost across multiple PRs, includes cost in GitHub revie
   assert.equal(emptyResult.totalCostUsd, 0);
   assert.deepEqual(emptyResult.modelsUsed, []);
 });
+
+test("runAutoReview reports actual Pi response models and joins multiple models in the run total", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-models-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cfg = path.join(dir, "repos.json");
+  fs.writeFileSync(cfg, JSON.stringify({ repositories: ["org/repo"], model: "github-copilot/gpt-6.2-sol" }));
+
+  const submitted = [];
+  const logs = [];
+  const models = { 1: "github-copilot/gpt-6.2-sol-2026", 2: "anthropic/claude-sonnet-4-6" };
+  const result = await runAutoReview(
+    { configPath: cfg, stateDir: dir, dryRun: false },
+    {
+      getCurrentUser: async () => "ExampleReviewer",
+      listOpenPrs: async () => [1, 2].map((number) => ({
+        number,
+        title: `PR ${number}`,
+        body: "",
+        url: `u${number}`,
+        isDraft: false,
+        author: { login: "alice" },
+        headRefOid: `sha${number}`,
+        baseRefName: "main",
+        headRefName: `f${number}`,
+      })),
+      getLastUserReview: async () => null,
+      preparePrCheckout: async ({ prNumber }) => ({ workDir: path.join(dir, String(prNumber)), diffText: "" }),
+      runPiReview: async ({ workDir }) => {
+        const number = Number(path.basename(workDir));
+        return {
+          output: JSON.stringify({ version: 2, summary: "ok", findings: [], assessments: [] }),
+          costUsd: 0.01,
+          model: models[number],
+        };
+      },
+      submitPrReview: async (_repo, prNumber, payload) => submitted.push({ prNumber, payload }),
+      log: (m) => logs.push(m),
+      errorLog: () => {},
+    }
+  );
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.modelsUsed, ["github-copilot/gpt-6.2-sol-2026", "anthropic/claude-sonnet-4-6"]);
+  assert.ok(submitted[0].payload.body.endsWith("\n\nLLM spend: $0.0100 (github-copilot/gpt-6.2-sol-2026)"));
+  assert.ok(submitted[1].payload.body.endsWith("\n\nLLM spend: $0.0100 (anthropic/claude-sonnet-4-6)"));
+  assert.equal(logs.at(-1), "Total LLM spend: $0.0200 (github-copilot/gpt-6.2-sol-2026, anthropic/claude-sonnet-4-6)");
+});
