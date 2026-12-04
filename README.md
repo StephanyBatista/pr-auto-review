@@ -91,6 +91,8 @@ Se não houver PRs elegíveis, o código não inicia uma revisão no Pi. Para ca
 
 `--dry-run` também executa a análise completa e consome a cota do modelo. Ele apenas não publica o review nem registra o commit como revisado.
 
+Se a resposta falhar na validação do contrato JSON, o runner tenta **um reparo** com a análise já produzida, o contexto e o erro de validação. Esse reparo usa o mesmo modelo configurado, sem ferramentas, OCR, extensões ou sessão persistida, com timeout de 2 minutos. O custo é somado ao da análise no log e no review do GitHub. A resposta reparada passa pela mesma validação e pelas verificações de SHA/discussão antes de qualquer publicação ou resolução de thread. Se continuar inválida ou o reparo falhar, o PR continua sem publicação e o erro fica explícito; não há aprovação automática como fallback. Uma rodada futura pode tentar novamente.
+
 ## Arquivos do projeto
 
 | Arquivo | Responsabilidade |

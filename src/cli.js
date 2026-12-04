@@ -27,7 +27,7 @@ import {
   resolveReviewThread,
   submitPrReview,
 } from "./github.js";
-import { buildReviewPrompt, preparePrCheckout, runPiFollowUp, runPiReview } from "./git-cache.js";
+import { buildReviewPrompt, preparePrCheckout, runPiFollowUp, runPiReview, runPiRepair } from "./git-cache.js";
 import { buildFollowUpPrompt, parseFollowUpOutput, selectBlockingThreads, threadsFingerprint } from "./follow-up.js";
 import { fetchReviewContext, createContextFile } from "./review-context.js";
 
@@ -78,6 +78,7 @@ export async function runAutoReview(opts, deps = {}) {
     preparePrCheckout: prepareCheckout = preparePrCheckout,
     runPiReview: runReview = runPiReview,
     runPiFollowUp: runFollowUpReview = runPiFollowUp,
+    runPiRepair: repairReview = runPiRepair,
     resolveReviewThread: resolveThread = resolveReviewThread,
     submitPrReview: submitReview = submitPrReview,
     log = console.log,
@@ -100,6 +101,24 @@ export async function runAutoReview(opts, deps = {}) {
     totalCostUsd += safe;
     hadActivity = true;
     if (usedModel) modelsUsed.add(usedModel);
+  };
+
+  const parseWithRepair = async (result, parse, args) => {
+    const usedModel = result.model ?? args.model;
+    recordLlmUsage(result.costUsd, usedModel);
+    try {
+      return { parsed: parse(result.output), costUsd: result.costUsd, model: usedModel };
+    } catch (err) {
+      log(`${args.tag}: resposta inválida; tentando reparar o JSON sem repetir a revisão (${err.message})`);
+      const repaired = await repairReview({ ...args, output: result.output, validationError: err.message });
+      const repairModel = repaired.model ?? args.model;
+      recordLlmUsage(repaired.costUsd, repairModel);
+      return {
+        parsed: parse(repaired.output),
+        costUsd: (result.costUsd ?? 0) + (repaired.costUsd ?? 0),
+        model: [...new Set([usedModel, repairModel])].join(", "),
+      };
+    }
   };
 
   try {
@@ -174,10 +193,10 @@ export async function runAutoReview(opts, deps = {}) {
           });
           const prompt = buildFollowUpPrompt({ repo, pr, contextPath: privateContext.filePath });
           const followResult = await runFollowUpReview({ workDir, prompt, model });
-          const usedModel = followResult.model ?? model;
-          const costUsd = followResult.costUsd ?? 0;
-          recordLlmUsage(costUsd, usedModel);
-          const decisions = parseFollowUpOutput(followResult.output, open);
+          const { parsed: decisions, costUsd, model: usedModel } = await parseWithRepair(
+            followResult, output => parseFollowUpOutput(output, open),
+            { workDir, prompt, context: { openThreads: open }, model, tag }
+          );
 
           const freshContext = await fetchContext(repo, pr.number);
           checkState(await getState(repo, pr.number));
@@ -215,10 +234,10 @@ export async function runAutoReview(opts, deps = {}) {
           const diffHunks = parseUnifiedDiffRightHunks(diffText);
           const prompt = buildReviewPrompt({ repo, pr, baseRefName: pr.baseRefName, contextPath: privateContext.filePath });
           const reviewResult = await runReview({ workDir, prompt, model });
-          const usedModel = reviewResult.model ?? model;
-          const costUsd = reviewResult.costUsd ?? 0;
-          recordLlmUsage(costUsd, usedModel);
-          const { summary, findings, assessments } = parseContextualReviewOutput(reviewResult.output, context);
+          const { parsed: { summary, findings, assessments }, costUsd, model: usedModel } = await parseWithRepair(
+            reviewResult, output => parseContextualReviewOutput(output, context),
+            { workDir, prompt, context, model, tag }
+          );
           const payload = buildContextualReviewPayload({
             commitId: pr.headRefOid,
             summary,

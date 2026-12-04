@@ -12,13 +12,13 @@ const PR = { number: 7, title: "Example", body: "", url: "u", isDraft: false, au
   headRefOid: "head", baseRefName: "main", headRefName: "f" };
 const evidence = [{ path: "src/a.js", line: 21, explanation: "Null check present" }];
 
-function scenario({ dir, mutate = () => {}, decisions = [], dryRun = false, reviewState = "CHANGES_REQUESTED", costUsd = 0.0035, model = "github-copilot/gpt-6.2-sol" }) {
+function scenario({ dir, mutate = () => {}, decisions = [], dryRun = false, reviewState = "CHANGES_REQUESTED", costUsd = 0.0035, model = "github-copilot/gpt-6.2-sol", malformed = false }) {
   const cfg = path.join(dir, "repos.json");
   fs.writeFileSync(cfg, JSON.stringify({ repositories: [fixture.repo] }));
   const f = structuredClone(fixture);
   mutate(f);
   const context = normalizeReviewContext(f);
-  const out = { submitted: [], resolved: [], logs: [], followUps: 0, ocrCalls: 0 };
+  const out = { submitted: [], resolved: [], logs: [], followUps: 0, ocrCalls: 0, repairs: 0 };
   return runAutoReview({ configPath: cfg, stateDir: dir, dryRun }, {
     getCurrentUser: async () => "reviewer",
     listOpenPrs: async () => [PR],
@@ -32,7 +32,12 @@ function scenario({ dir, mutate = () => {}, decisions = [], dryRun = false, revi
       out.followUps++;
       const contextPath = /context file at: (\S+)/.exec(prompt)[1];
       out.openThreads = JSON.parse(fs.readFileSync(contextPath, "utf8")).openThreads.map(t => t.id);
-      return { output: JSON.stringify({ version: 1, resolutions: decisions }), costUsd, model };
+      return { output: malformed ? "not JSON" : JSON.stringify({ version: 1, resolutions: decisions }), costUsd, model };
+    },
+    runPiRepair: async ({ context }) => {
+      out.repairs++;
+      assert.deepEqual(context.openThreads.map(t => t.id), ["thread:T1"]);
+      return { output: JSON.stringify({ version: 1, resolutions: decisions }), costUsd: 0.001, model };
     },
     resolveReviewThread: async id => out.resolved.push(id),
     submitPrReview: async (_repo, _number, payload) => out.submitted.push(payload),
@@ -104,6 +109,20 @@ test("follow-up in dry-run calls the LLM but resolves, approves and writes nothi
   assert.equal(r.logs.at(-1), "Total LLM spend: $0.0035 (github-copilot/gpt-6.2-sol)");
   assert.deepEqual(readState(dir).reviewed, {});
 });
+
+for (const proven of [true, false]) {
+  test(`follow-up repairs malformed JSON and ${proven ? "resolves only with evidence" : "rejects resolution without evidence"}`, async t => {
+    const r = await scenario({ dir: setup(t), malformed: true,
+      mutate: f => { f.threads[0].isResolved = false; },
+      decisions: [{ ...resolveT1, evidence: proven ? evidence : [] }] });
+    assert.equal(r.followUps, 1);
+    assert.equal(r.repairs, 1);
+    assert.equal(r.result.ok, proven);
+    assert.deepEqual(r.resolved, proven ? ["T1"] : []);
+    assert.equal(r.submitted.length, proven ? 1 : 0);
+    assert.ok(Math.abs(r.result.totalCostUsd - 0.0045) < 1e-9);
+  });
+}
 
 test("follow-up never approves a changes-requested PR without a bot critical/high thread", async t => {
   const r = await scenario({ dir: setup(t), mutate: f => { f.inlineComments[0].body = "[MEDIUM] Prior issue"; } });

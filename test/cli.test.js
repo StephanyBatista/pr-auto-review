@@ -9,6 +9,7 @@ import { normalizeReviewContext } from "../src/review-context.js";
 // External GitHub boundaries are controlled; the real CLI/context/payload logic still runs.
 function runAutoReview(opts, deps) {
   return runActualAutoReview(opts, {
+    runPiRepair: async () => { throw new Error("Repair unavailable in this fixture"); },
     fetchReviewContext: async (repo, prNumber) => normalizeReviewContext({
       repo, prNumber, inlineComments: [], threads: [], reviews: [], conversationComments: [],
     }),

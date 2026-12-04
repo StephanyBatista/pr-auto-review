@@ -56,6 +56,12 @@ test("rejects missing duplicate invented and legacy assessments", () => {
   assert.throws(() => payloads.parseContextualReviewOutput(JSON.stringify(review())));
 });
 
+test("validation errors identify the collection, index and invalid field", () => {
+  assert.throws(() => parse(review([{ ...assessment(), rationale: "" }])), /assessments\[0\]\.rationale/);
+  assert.throws(() => parse(review([{ ...assessment(), evidence: null }])), /assessments\[0\]\.evidence/);
+  assert.throws(() => parse(review([assessment()], [{ ...assessment(), rationale: undefined }])), /findings\[0\]\.rationale/);
+});
+
 test("rejects malformed optional severity", () => {
   assert.throws(() => parse(review([{ ...assessment("fixed"), severity: 42 }])), /severity/i);
 });

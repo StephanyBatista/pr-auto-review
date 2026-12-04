@@ -10,6 +10,7 @@ import {
   parsePiJsonOutput,
   runPiReview,
   runPiFollowUp,
+  runPiRepair,
   SKILL_PATH,
 } from "../src/git-cache.js";
 
@@ -221,4 +222,24 @@ test("runPiFollowUp runs pi in json mode without the OCR skill", async () => {
     costUsd: 0.0035,
     model: "github-copilot/gpt-6.2-sol",
   });
+});
+
+test("runPiRepair sends previous analysis over stdin with no tools or persisted session", async () => {
+  const data = { prompt: "Return contract version 2", output: "original analysis",
+    validationError: "Invalid findings[0].rationale", context: { discussions: [] } };
+  const result = await runPiRepair({ workDir: "/tmp/work", model: "anthropic/claude-opus-5-5", ...data,
+    exec: async (cmd, args, opts) => {
+      assert.equal(cmd, "pi");
+      for (const flag of ["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-session", "--no-context-files"]) {
+        assert.ok(args.includes(flag), flag);
+      }
+      assert.equal(args.includes("--skill"), false);
+      assert.equal(args[args.indexOf("--model") + 1], "anthropic/claude-opus-5-5");
+      assert.equal(opts.cwd, "/tmp/work");
+      assert.equal(opts.timeoutMs, 120_000);
+      assert.deepEqual(JSON.parse(opts.input), data);
+      return { stdout: jsonl([{ type: "message_end", message: { role: "assistant", stopReason: "stop",
+        content: [{ type: "text", text: '{"version":2}' }], usage: { cost: { total: 0.02 } } } }]) };
+    } });
+  assert.deepEqual(result, { output: '{"version":2}', costUsd: 0.02, model: "anthropic/claude-opus-5-5" });
 });

@@ -95,9 +95,13 @@ export function parseContextualReviewOutput(rawOutput, context) {
   }
   const discussions = new Map(context.discussions.map(d => [d.id, d]));
   const seen = new Set();
-  function item(value, historical) {
-    if (!value || !nonempty(value.rationale) || !Array.isArray(value.evidence)) {
-      throw new Error("Invalid assessment rationale or evidence");
+  function item(value, historical, index) {
+    const location = `${historical ? "assessments" : "findings"}[${index}]`;
+    if (!nonempty(value?.rationale)) {
+      throw new Error(`Invalid ${location}.rationale: expected non-empty text`);
+    }
+    if (!Array.isArray(value.evidence)) {
+      throw new Error(`Invalid ${location}.evidence: expected an array (use [] only when evidence is optional)`);
     }
     const allowed = historical
       ? ["existing", "fixed", "clarified", "needs_human", "not_a_finding"]
@@ -141,8 +145,8 @@ export function parseContextualReviewOutput(rawOutput, context) {
       start_line: parseOptionalLine(value.start_line, "start_line"),
       end_line: parseOptionalLine(value.end_line, "end_line") };
   }
-  const findings = parsed.findings.map(v => item(v, false));
-  const assessments = parsed.assessments.map(v => item(v, true));
+  const findings = parsed.findings.map((v, i) => item(v, false, i));
+  const assessments = parsed.assessments.map((v, i) => item(v, true, i));
   if (seen.size !== discussions.size) throw new Error("Missing historical assessments");
   return { version: 2, summary: parsed.summary, findings, assessments };
 }

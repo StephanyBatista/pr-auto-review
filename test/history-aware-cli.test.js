@@ -22,6 +22,7 @@ for (const mode of ["existing", "human", "dry-run", "human-dry-run", "review-err
     const prs = (continueCase ? [7, 8] : [7]).map(number => ({ number, title: "Example", body: "", url: "url", author: { login: "author" },
       isDraft: false, headRefOid: `sha${number}`, baseRefName: "main" }));
     const result = await runAutoReview({ stateDir: dir, configPath, dryRun: mode.endsWith("dry-run") }, {
+      runPiRepair: async () => { throw new Error("Repair unavailable in this fixture"); },
       getCurrentUser: async () => "reviewer",
       listOpenPrs: async () => prs,
       getLastUserReview: async () => null,
