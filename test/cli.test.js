@@ -51,9 +51,17 @@ test("runAutoReview posts review and persists state on valid pi output, and neve
       }),
       runPiReview: async ({ prompt }) => {
         if (prompt.includes("PR #1")) {
-          return '```json\n{"version":2,"summary":"Clean","findings":[],"assessments":[]}\n```';
+          return {
+            output: '```json\n{"version":2,"summary":"Clean","findings":[],"assessments":[]}\n```',
+            costUsd: 0.01,
+            model: "github-copilot/gpt-6.2-sol",
+          };
         }
-        return "not valid json output";
+        return {
+          output: "not valid json output",
+          costUsd: 0.005,
+          model: "github-copilot/gpt-6.2-sol",
+        };
       },
       submitPrReview: async (repo, prNumber, payload) => {
         submitted.push({ repo, prNumber, payload });
@@ -65,10 +73,13 @@ test("runAutoReview posts review and persists state on valid pi output, and neve
 
   assert.equal(result.ok, false);
   assert.equal(result.reviewed, 1);
+  assert.ok(Math.abs(result.totalCostUsd - 0.015) < 1e-9);
+  assert.deepEqual(result.modelsUsed, ["github-copilot/gpt-6.2-sol"]);
   assert.equal(result.errors.length, 1);
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].prNumber, 1);
   assert.equal(submitted[0].payload.event, "APPROVE");
+  assert.ok(submitted[0].payload.body.endsWith("\n\nLLM spend: $0.0100 (github-copilot/gpt-6.2-sol)"));
 
   const state = readState(dir);
   assert.equal(state.reviewed["org/repo#1"].headSha, "sha1");
@@ -96,7 +107,11 @@ test("runAutoReview dry-run uses the configured model without posting or writing
       preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
       runPiReview: async ({ model }) => {
         reviewModel = model;
-        return '```json\n{"version":2,"summary":"ok","findings":[],"assessments":[]}\n```';
+        return {
+          output: '```json\n{"version":2,"summary":"ok","findings":[],"assessments":[]}\n```',
+          costUsd: 0.02,
+          model,
+        };
       },
       submitPrReview: async () => {
         submitCalled = true;
@@ -149,7 +164,11 @@ for (const scenario of [
         }],
         getLastUserReview: async () => null,
         preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
-        runPiReview: async () => JSON.stringify({ version: 2, summary: "Review details", assessments: [], findings: scenario.findings.map(f => ({ ...f, classification: "new", rationale: "New issue", evidence: [{ path: f.path, line: 1, explanation: "Code evidence" }] })) }),
+        runPiReview: async () => ({
+          output: JSON.stringify({ version: 2, summary: "Review details", assessments: [], findings: scenario.findings.map(f => ({ ...f, classification: "new", rationale: "New issue", evidence: [{ path: f.path, line: 1, explanation: "Code evidence" }] })) }),
+          costUsd: 0.0125,
+          model: "github-copilot/gpt-6.2-sol",
+        }),
         submitPrReview: async () => {
           assert.equal(scenario.dryRun, false);
           assert.deepEqual(messages, [], "Do not log an approval before GitHub accepts it");
@@ -161,7 +180,12 @@ for (const scenario of [
     );
 
     assert.equal(result.ok, !scenario.failSubmission);
-    assert.deepEqual(messages, scenario.expected ? [scenario.expected] : []);
+    assert.deepEqual(
+      messages,
+      scenario.expected
+        ? [`${scenario.expected} (LLM: $0.0125, github-copilot/gpt-6.2-sol)`, "Total LLM spend: $0.0125 (github-copilot/gpt-6.2-sol)"]
+        : ["Total LLM spend: $0.0125 (github-copilot/gpt-6.2-sol)"]
+    );
     if (scenario.failSubmission) {
       assert.equal(errors.length, 1);
       assert.match(errors[0], /GitHub unavailable/);
@@ -207,7 +231,11 @@ for (const failSecond of [false, true]) {
           active--;
           events.push(`end:${number}`);
           if (failSecond && number === "2") throw new Error("Review failed");
-          return JSON.stringify({ version: 2, summary: "Reviewed", findings: [], assessments: [] });
+          return {
+            output: JSON.stringify({ version: 2, summary: "Reviewed", findings: [], assessments: [] }),
+            costUsd: 0.01,
+            model: "github-copilot/gpt-6.2-sol",
+          };
         },
         submitPrReview: async (_repo, number) => {
           events.push(`submit:${number}`);
@@ -269,7 +297,11 @@ test("runAutoReview continues to remaining repos when checking existing reviews 
         return false;
       },
       preparePrCheckout: async () => ({ workDir: dir, diffText: "" }),
-      runPiReview: async () => '```json\n{"version":2,"summary":"ok","findings":[],"assessments":[]}\n```',
+      runPiReview: async () => ({
+        output: '```json\n{"version":2,"summary":"ok","findings":[],"assessments":[]}\n```',
+        costUsd: 0.01,
+        model: "github-copilot/gpt-6.2-sol",
+      }),
       submitPrReview: async (repo, prNumber, payload) => submitted.push({ repo, prNumber, payload }),
       log: () => {},
       errorLog: () => {},
@@ -281,4 +313,69 @@ test("runAutoReview continues to remaining repos when checking existing reviews 
   assert.equal(result.errors.length, 1);
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].repo, "org/good");
+});
+
+test("runAutoReview sums cost across multiple PRs, includes cost in GitHub review body, and stays silent when no PRs run", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-cost-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cfg = path.join(dir, "repos.json");
+  fs.writeFileSync(cfg, JSON.stringify({ repositories: ["org/repo"] }));
+
+  const submitted = [];
+  const logs = [];
+  const costs = { 1: 0.01, 2: 0.025, 3: 0.005 };
+  const result = await runAutoReview(
+    { configPath: cfg, stateDir: dir, dryRun: false },
+    {
+      getCurrentUser: async () => "ExampleReviewer",
+      listOpenPrs: async () => [1, 2, 3].map((number) => ({
+        number,
+        title: `PR ${number}`,
+        body: "",
+        url: `u${number}`,
+        isDraft: false,
+        author: { login: "alice" },
+        headRefOid: `sha${number}`,
+        baseRefName: "main",
+        headRefName: `f${number}`,
+      })),
+      getLastUserReview: async () => null,
+      preparePrCheckout: async ({ prNumber }) => ({ workDir: path.join(dir, String(prNumber)), diffText: "" }),
+      runPiReview: async ({ workDir }) => {
+        const number = Number(path.basename(workDir));
+        return {
+          output: number === 3
+            ? "invalid json"
+            : JSON.stringify({ version: 2, summary: "ok", findings: [], assessments: [] }),
+          costUsd: costs[number],
+          model: "github-copilot/gpt-6.2-sol",
+        };
+      },
+      submitPrReview: async (_repo, prNumber, payload) => submitted.push({ prNumber, payload }),
+      log: (m) => logs.push(m),
+      errorLog: () => {},
+    }
+  );
+
+  assert.equal(result.ok, false);
+  assert.equal(result.reviewed, 2);
+  assert.ok(Math.abs(result.totalCostUsd - 0.04) < 1e-9);
+  assert.deepEqual(result.modelsUsed, ["github-copilot/gpt-6.2-sol"]);
+  assert.ok(submitted[0].payload.body.endsWith("\n\nLLM spend: $0.0100 (github-copilot/gpt-6.2-sol)"));
+  assert.ok(submitted[1].payload.body.endsWith("\n\nLLM spend: $0.0250 (github-copilot/gpt-6.2-sol)"));
+  assert.equal(logs.at(-1), "Total LLM spend: $0.0400 (github-copilot/gpt-6.2-sol)");
+
+  const emptyLogs = [];
+  const emptyResult = await runAutoReview(
+    { configPath: cfg, stateDir: dir, dryRun: false },
+    {
+      getCurrentUser: async () => "ExampleReviewer",
+      listOpenPrs: async () => [],
+      log: (m) => emptyLogs.push(m),
+      errorLog: () => {},
+    }
+  );
+  assert.deepEqual(emptyLogs, []);
+  assert.equal(emptyResult.totalCostUsd, 0);
+  assert.deepEqual(emptyResult.modelsUsed, []);
 });

@@ -58,10 +58,14 @@ for (const mode of ["existing", "human", "dry-run", "human-dry-run", "review-err
         assert.match(prompt, new RegExp(file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
         const ctx = JSON.parse(fs.readFileSync(file, "utf8"));
         if (ctx.prNumber === 7) assert.equal(ctx.discussions[0].messages[1].body, "Corrected; see code");
-        return JSON.stringify({ version: 2, summary: "Summary", findings: [],
-          assessments: mode === "missing-assessment" || ctx.prNumber === 8 ? [] : [{ discussion_id: "thread:T1",
-            classification: mode.startsWith("human") ? "needs_human" : "existing", severity: "high",
-            rationale: "Need verified evidence", evidence }] });
+        return {
+          output: JSON.stringify({ version: 2, summary: "Summary", findings: [],
+            assessments: mode === "missing-assessment" || ctx.prNumber === 8 ? [] : [{ discussion_id: "thread:T1",
+              classification: mode.startsWith("human") ? "needs_human" : "existing", severity: "high",
+              rationale: "Need verified evidence", evidence }] }),
+          costUsd: 0.01,
+          model: "github-copilot/gpt-6.2-sol",
+        };
       },
       submitPrReview: async (_repo, number, payload) => {
         if (mode === "submit-error") throw new Error("GitHub failed");
@@ -77,6 +81,7 @@ for (const mode of ["existing", "human", "dry-run", "human-dry-run", "review-err
       assert.equal(submitted[0].payload.event, event);
       assert.deepEqual(submitted[0].payload.comments, []);
       assert.match(submitted[0].payload.body, /discussion_r101/);
+      assert.match(submitted[0].payload.body, /LLM spend: \$0\.0100 \(github-copilot\/gpt-6\.2-sol\)/);
       assert.equal(state[`${fixture.repo}#7`].event, event);
       if (mode === "human") assert.match(logs[0], /NÃO APROVADO — revisão humana necessária/);
     } else if (mode.endsWith("dry-run")) {

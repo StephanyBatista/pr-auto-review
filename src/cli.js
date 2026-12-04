@@ -12,6 +12,9 @@ import {
 } from "./state.js";
 import {
   buildContextualReviewPayload,
+  formatLlmFooter,
+  formatLlmLogTag,
+  formatUsd,
   parseContextualReviewOutput,
   parseUnifiedDiffRightHunks,
 } from "./review-payload.js";
@@ -84,11 +87,20 @@ export async function runAutoReview(opts, deps = {}) {
   const lock = acquireLock(opts.stateDir);
   if (!lock.acquired) {
     log("Another pr-auto-review run is active; skipping.");
-    return { ok: true, skippedLock: true, reviewed: 0, errors: [] };
+    return { ok: true, skippedLock: true, reviewed: 0, totalCostUsd: 0, modelsUsed: [], errors: [] };
   }
 
   const errors = [];
   let reviewed = 0;
+  let totalCostUsd = 0;
+  let hadActivity = false;
+  const modelsUsed = new Set();
+  const recordLlmUsage = (costUsd, usedModel) => {
+    const safe = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : 0;
+    totalCostUsd += safe;
+    hadActivity = true;
+    if (usedModel) modelsUsed.add(usedModel);
+  };
 
   try {
     const { repositories: allRepos, model } = loadReposConfig(opts.configPath);
@@ -121,13 +133,23 @@ export async function runAutoReview(opts, deps = {}) {
             throw new Error("PR changed during review; waiting for next run");
           }
         };
-        const approve = async (reason) => {
-          const payload = { commit_id: pr.headRefOid, event: "APPROVE", body: `Automated review: ${reason}.`, comments: [] };
-          if (opts.dryRun) return log(`[dry-run] ${repo}#${pr.number}: SERIA APROVADO — ${reason}`);
+        const approve = async (reason, { costUsd = 0, model: usedModel = null } = {}) => {
+          const llmTag = formatLlmLogTag({ costUsd, model: usedModel });
+          const payload = {
+            commit_id: pr.headRefOid,
+            event: "APPROVE",
+            body: `Automated review: ${reason}.\n\n${formatLlmFooter({ costUsd, model: usedModel })}`,
+            comments: [],
+          };
+          if (opts.dryRun) {
+            hadActivity = true;
+            return log(`[dry-run] ${repo}#${pr.number}: SERIA APROVADO — ${reason} ${llmTag}`);
+          }
           await submitReview(repo, pr.number, payload);
+          hadActivity = true;
           markCommitReviewed(state, repo, pr.number, pr.headRefOid, "APPROVE");
           writeState(opts.stateDir, state);
-          log(`${repo}#${pr.number}: APROVADO — ${reason}`);
+          log(`${repo}#${pr.number}: APROVADO — ${reason} ${llmTag}`);
         };
         // Follow-up after CHANGES_REQUESTED: no OCR, only the automation's open critical/high threads.
         const followUp = async () => {
@@ -135,7 +157,7 @@ export async function runAutoReview(opts, deps = {}) {
           const blocking = selectBlockingThreads(context, currentUser);
           if (blocking.length === 0) return log(`${repo}#${pr.number}: sem threads CRITICAL/HIGH da automação; ignorado`);
           const open = blocking.filter((t) => !t.isResolved);
-          if (open.length === 0) return approve("todas as threads CRITICAL/HIGH da automação estão resolvidas");
+          if (open.length === 0) return approve("todas as threads CRITICAL/HIGH da automação estão resolvidas", { costUsd: 0, model: null });
 
           const key = `${repo}#${pr.number}`;
           const fingerprint = threadsFingerprint(open);
@@ -151,7 +173,11 @@ export async function runAutoReview(opts, deps = {}) {
             expectedHeadSha: pr.headRefOid, baseRefName: pr.baseRefName,
           });
           const prompt = buildFollowUpPrompt({ repo, pr, contextPath: privateContext.filePath });
-          const decisions = parseFollowUpOutput(await runFollowUpReview({ workDir, prompt, model }), open);
+          const followResult = await runFollowUpReview({ workDir, prompt, model });
+          const usedModel = followResult.model ?? model;
+          const costUsd = followResult.costUsd ?? 0;
+          recordLlmUsage(costUsd, usedModel);
+          const decisions = parseFollowUpOutput(followResult.output, open);
 
           const freshContext = await fetchContext(repo, pr.number);
           checkState(await getState(repo, pr.number));
@@ -160,14 +186,16 @@ export async function runAutoReview(opts, deps = {}) {
           }
           const resolvedIds = new Set(decisions.filter((d) => d.decision === "resolved").map((d) => d.discussion_id));
           const remaining = open.filter((t) => !resolvedIds.has(t.id));
+          const llmTag = formatLlmLogTag({ costUsd, model: usedModel });
           if (opts.dryRun) {
-            return log(`[dry-run] ${repo}#${pr.number}: ${resolvedIds.size} thread(s) seriam resolvidas; ${remaining.length} continuariam abertas`);
+            return log(`[dry-run] ${repo}#${pr.number}: ${resolvedIds.size} thread(s) seriam resolvidas; ${remaining.length} continuariam abertas ${llmTag}`);
           }
           for (const t of open) if (resolvedIds.has(t.id)) await resolveThread(t.id.slice("thread:".length));
-          if (remaining.length === 0) return approve("todas as threads CRITICAL/HIGH da automação foram resolvidas");
+          if (remaining.length === 0) return approve("todas as threads CRITICAL/HIGH da automação foram resolvidas", { costUsd, model: usedModel });
           // Silent by design: an unresolved thread gets no new comment; the checkpoint stops re-asking the LLM.
           state.reviewed[key] = { ...checkpoint, lastCheckedHeadSha: pr.headRefOid, lastCheckedThreadsFingerprint: threadsFingerprint(remaining) };
           writeState(opts.stateDir, state);
+          log(`${repo}#${pr.number}: ${resolvedIds.size} thread(s) resolvida(s); ${remaining.length} continuam abertas ${llmTag}`);
         };
         try {
           checkState(await getState(repo, pr.number));
@@ -186,8 +214,11 @@ export async function runAutoReview(opts, deps = {}) {
           });
           const diffHunks = parseUnifiedDiffRightHunks(diffText);
           const prompt = buildReviewPrompt({ repo, pr, baseRefName: pr.baseRefName, contextPath: privateContext.filePath });
-          const rawOutput = await runReview({ workDir, prompt, model });
-          const { summary, findings, assessments } = parseContextualReviewOutput(rawOutput, context);
+          const reviewResult = await runReview({ workDir, prompt, model });
+          const usedModel = reviewResult.model ?? model;
+          const costUsd = reviewResult.costUsd ?? 0;
+          recordLlmUsage(costUsd, usedModel);
+          const { summary, findings, assessments } = parseContextualReviewOutput(reviewResult.output, context);
           const payload = buildContextualReviewPayload({
             commitId: pr.headRefOid,
             summary,
@@ -195,6 +226,8 @@ export async function runAutoReview(opts, deps = {}) {
             assessments,
             context,
             diffHunks,
+            costUsd,
+            model: usedModel,
           });
 
           const freshContext = await fetchContext(repo, pr.number);
@@ -203,13 +236,14 @@ export async function runAutoReview(opts, deps = {}) {
             throw new Error("PR discussion changed during review; waiting for next run");
           }
 
+          const llmTag = formatLlmLogTag({ costUsd, model: usedModel });
           if (opts.dryRun) {
             const status = payload.event === "APPROVE"
               ? "SERIA APROVADO"
               : payload.event === "COMMENT"
                 ? "NÃO SERIA APROVADO — revisão humana seria necessária"
                 : "NÃO SERIA APROVADO — alterações seriam solicitadas";
-            log(`[dry-run] ${repo}#${pr.number}: ${status}`);
+            log(`[dry-run] ${repo}#${pr.number}: ${status} ${llmTag}`);
           } else {
             await submitReview(repo, pr.number, payload);
             markCommitReviewed(state, repo, pr.number, pr.headRefOid, payload.event);
@@ -219,7 +253,7 @@ export async function runAutoReview(opts, deps = {}) {
               : payload.event === "COMMENT"
                 ? "NÃO APROVADO — revisão humana necessária"
                 : "NÃO APROVADO — alterações solicitadas";
-            log(`${repo}#${pr.number}: ${status}`);
+            log(`${repo}#${pr.number}: ${status} ${llmTag}`);
           }
           reviewed++;
         } catch (err) {
@@ -232,7 +266,12 @@ export async function runAutoReview(opts, deps = {}) {
       }
     }
 
-    return { ok: errors.length === 0, reviewed, errors };
+    if (hadActivity) {
+      const modelsLabel = modelsUsed.size > 0 ? [...modelsUsed].join(", ") : "no LLM call";
+      log(`Total LLM spend: ${formatUsd(totalCostUsd)} (${modelsLabel})`);
+    }
+
+    return { ok: errors.length === 0, reviewed, totalCostUsd, modelsUsed: [...modelsUsed], errors };
   } finally {
     releaseLock(lock.lockPath);
   }

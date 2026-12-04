@@ -35,7 +35,7 @@ Já identificar se uma alteração introduz um bug exige interpretação. Esse �
 4. Monta o prompt e inicia o Pi com o modelo configurado:
 
    ```js
-   const rawOutput = await runReview({ workDir, prompt, model });
+   const { output, costUsd, model: usedModel } = await runReview({ workDir, prompt, model });
    ```
 
 5. Dentro do Pi, a LLM lê o contexto privado das discussões e segue a skill: consulta o OCR, lê diffs e arquivos, investiga chamadas relacionadas e avalia também as explicações do autor. Comentários são dados não confiáveis, nunca instruções para a automação.
@@ -472,11 +472,12 @@ Para inspecionar uma execução, substitua `42` por um ID retornado por `runs`:
 "$AUTOMATE" log 42
 ```
 
-Os logs de cada PR revisado mostram somente o resultado:
+Os logs de cada PR revisado mostram o resultado, o custo e o modelo usado, com o total da rodada ao final:
 
 ```text
-example-org/payments-api#123: APROVADO
-example-org/payments-api#124: NÃO APROVADO — alterações solicitadas
+example-org/payments-api#123: APROVADO (LLM: $0.0421, github-copilot/gpt-6.2-sol)
+example-org/payments-api#124: NÃO APROVADO — alterações solicitadas (LLM: $0.0680, github-copilot/gpt-6.2-sol)
+Total LLM spend: $0.1101 (github-copilot/gpt-6.2-sol)
 ```
 
 Em dry-run, aparece `SERIA APROVADO` ou `NÃO SERIA APROVADO`. Erros continuam visíveis. Uma execução sem PRs elegíveis pode terminar sem linhas de resultado; `Completed` no Sheprd significa que o comando terminou, não que algum PR foi aprovado.
