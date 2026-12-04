@@ -147,7 +147,20 @@ export function parseContextualReviewOutput(rawOutput, context) {
   return { version: 2, summary: parsed.summary, findings, assessments };
 }
 
-export function buildContextualReviewPayload({ commitId, findings, assessments, context, diffHunks }) {
+export function formatUsd(costUsd) {
+  const safe = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 ? costUsd : 0;
+  return `$${safe.toFixed(4)}`;
+}
+
+export function formatLlmFooter({ costUsd = 0, model = null } = {}) {
+  return `LLM spend: ${formatUsd(costUsd)} (${model || "no LLM call"})`;
+}
+
+export function formatLlmLogTag({ costUsd = 0, model = null } = {}) {
+  return `(LLM: ${formatUsd(costUsd)}, ${model || "no LLM call"})`;
+}
+
+export function buildContextualReviewPayload({ commitId, findings, assessments, context, diffHunks, costUsd, model }) {
   const active = [...findings.filter(f => f.classification === "new"),
     ...assessments.filter(a => a.classification === "existing")];
   const human = [...findings, ...assessments].filter(a => a.classification === "needs_human");
@@ -162,6 +175,9 @@ export function buildContextualReviewPayload({ commitId, findings, assessments, 
   if (urls.length) payload.body += "\n\n### Existing findings\n" + urls.map(url => `- ${url}`).join("\n");
   if (human.length) payload.body += "\n\n### Human decision required\n" + human.map(a =>
     `- ${a.rationale}${a.discussion_id ? ` (${byId.get(a.discussion_id).url})` : ""}`).join("\n");
+  if (costUsd !== undefined || model !== undefined) {
+    payload.body += `\n\n${formatLlmFooter({ costUsd, model })}`;
+  }
   return payload;
 }
 

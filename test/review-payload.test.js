@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseUnifiedDiffRightHunks, parseContextualReviewOutput, buildContextualReviewPayload } from "../src/review-payload.js";
+import {
+  parseUnifiedDiffRightHunks,
+  parseContextualReviewOutput,
+  buildContextualReviewPayload,
+  formatUsd,
+  formatLlmFooter,
+  formatLlmLogTag,
+} from "../src/review-payload.js";
 const context = { discussions: [] };
 const evidence = [{ path: "src/a.js", line: 11, explanation: "Current code" }];
 const finding = values => ({ classification: "new", rationale: "Not previously reported", evidence,
@@ -76,4 +83,37 @@ test("outside-diff findings fall back to the summary only when the diff has no h
   });
   assert.equal(payload.comments.length, 0);
   assert.match(payload.body, /Additional Findings/);
+});
+
+test("formatUsd, formatLlmFooter, and formatLlmLogTag format USD to 4 decimals with model or no-LLM label", () => {
+  assert.equal(formatUsd(0.04214), "$0.0421");
+  assert.equal(formatUsd(0), "$0.0000");
+  assert.equal(formatUsd(Number.NaN), "$0.0000");
+  assert.equal(formatUsd(-1), "$0.0000");
+  assert.equal(formatLlmFooter({ costUsd: 0.0421, model: "github-copilot/gpt-6.2-sol" }), "LLM spend: $0.0421 (github-copilot/gpt-6.2-sol)");
+  assert.equal(formatLlmFooter({ costUsd: 0, model: null }), "LLM spend: $0.0000 (no LLM call)");
+  assert.equal(formatLlmLogTag({ costUsd: 0.0421, model: "github-copilot/gpt-6.2-sol" }), "(LLM: $0.0421, github-copilot/gpt-6.2-sol)");
+  assert.equal(formatLlmLogTag({ costUsd: 0, model: null }), "(LLM: $0.0000, no LLM call)");
+});
+
+test("buildContextualReviewPayload appends LLM spend and model footer when provided", () => {
+  const withCost = buildContextualReviewPayload({
+    commitId: "abc123",
+    context,
+    assessments: [],
+    findings: [],
+    diffHunks: parseUnifiedDiffRightHunks(SAMPLE_DIFF),
+    costUsd: 0.0123,
+    model: "github-copilot/gpt-6.2-sol",
+  });
+  assert.ok(withCost.body.endsWith("\n\nLLM spend: $0.0123 (github-copilot/gpt-6.2-sol)"));
+
+  const withoutCost = buildContextualReviewPayload({
+    commitId: "abc123",
+    context,
+    assessments: [],
+    findings: [],
+    diffHunks: parseUnifiedDiffRightHunks(SAMPLE_DIFF),
+  });
+  assert.doesNotMatch(withoutCost.body, /LLM spend:/);
 });
